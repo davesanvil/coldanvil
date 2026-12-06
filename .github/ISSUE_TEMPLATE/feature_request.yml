@@ -1,0 +1,45 @@
+name: Feature Request
+description: Propose a new interlock, harness adapter, or SDK capability
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `coldanvil` follows the Ponytail rule: zero external crates, `#![forbid(unsafe_code)]`, `<5ms` hook latency, and one static binary with nothing extra that can break at 2 AM.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or agent failure mode
+      description: What real failure mode or agent shortcut does this prevent?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed mechanical check
+      description: How should the CLI, hook, or SDK enforce or surface this fact?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target area
+      options:
+        - Merkle freeze / write_scope
+        - First-hand check witnessing
+        - Cross-family review gate / ledger
+        - CAS rollback journal (`tx`)
+        - Pre-publish hygiene scanner
+        - Signed receipts
+        - Harness hooks (Claude / AGY / Codex)
+        - Node.js / Python SDKs
+    validations:
+      required: true
+  - type: textarea
+    id: two_am_test
+    attributes:
+      label: The 2 AM test
+      description: Does this replace a prompt wish with a checkable fact without adding external runtime dependencies?
+    validations:
+      required: false

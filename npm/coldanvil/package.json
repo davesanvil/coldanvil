@@ -1,0 +1,40 @@
+{
+  "name": "coldanvil",
+  "version": "0.2.0",
+  "description": "Mechanical execution interlocks, O_NOFOLLOW Merkle digests, cross-family review gates, CAS rollback journals, and signed PR receipts for AI coding agents.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "bin": {
+    "coldanvil": "./bin/coldanvil.js"
+  },
+  "files": [
+    "bin/",
+    "index.mjs",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": "davesanvil/coldanvil",
+  "keywords": [
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "interlock",
+    "merkle",
+    "rollback",
+    "security"
+  ],
+  "scripts": {
+    "test": "node --test test.mjs"
+  }
+}

@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a soundness flaw, hook mismatch, or CLI bug in coldanvil
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For undisclosed security vulnerabilities (symlink escapes, gate bypasses, or secret-scanner evasions), please use GitHub's private Security Advisory tab as described in `SECURITY.md` instead of opening a public issue.
+        Please scrub any tokens, internal hostnames, or personal paths before submitting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the unexpected behavior or soundness violation.
+      placeholder: Describe what coldanvil did versus what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact command, hook payload, or Rust/Node/Python snippet that reproduces the issue.
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface / Harness
+      options:
+        - Rust CLI / library
+        - Node.js SDK (`npm/coldanvil`)
+        - Python SDK (`sdk/python`)
+        - Claude Code hook
+        - Google Antigravity (`agy`) hook
+        - OpenAI Codex CLI hook
+        - GitHub Action (`action.yml`)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version & OS
+      description: Output of `coldanvil --version` plus OS and architecture.
+      placeholder: "coldanvil 0.2.0 / Linux x86_64"
+    validations:
+      required: true

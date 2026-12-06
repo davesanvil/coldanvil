@@ -1,0 +1,168 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: coldanvil
+            native: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: coldanvil
+            native: false
+            cross_linux_arm64: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: coldanvil
+            native: true
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: coldanvil
+            native: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: coldanvil.exe
+            # Release binary built on Windows; POSIX integration tests run on Linux and macOS.
+            native: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux aarch64 cross-linker
+        if: ${{ matrix.cross_linux_arm64 == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Run Rust test suite (native targets)
+        if: ${{ matrix.native == true }}
+        run: cargo test --all-targets --locked
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Run self-checks on Linux x86_64
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/x86_64-unknown-linux-gnu/release/coldanvil demo --no-color
+          ./target/x86_64-unknown-linux-gnu/release/coldanvil hygiene .
+
+      - name: Package tar.gz archive
+        if: ${{ matrix.archive == 'tar.gz' }}
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          stage="coldanvil-${TAG}-${TARGET}"
+          mkdir -p "dist/${stage}"
+          cp "target/${TARGET}/release/${BIN}" "dist/${stage}/${BIN}"
+          cp LICENSE README.md "dist/${stage}/"
+          chmod +x "dist/${stage}/${BIN}"
+          tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+          rm -rf "dist/${stage}"
+
+      - name: Package zip archive
+        if: ${{ matrix.archive == 'zip' }}
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $stage = "coldanvil-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item "target/$env:TARGET/release/$env:BIN" "dist/$stage/$env:BIN"
+          Copy-Item LICENSE, README.md "dist/$stage/"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
+          Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coldanvil-${{ matrix.target }}
+          path: dist/coldanvil-*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum coldanvil-* | sort -k2 > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Create GitHub Release and attach assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            release-assets/coldanvil-* \
+            release-assets/SHA256SUMS.txt \
+            --title "coldanvil $TAG" \
+            --generate-notes

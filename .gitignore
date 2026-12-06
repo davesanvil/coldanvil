@@ -1,0 +1,9 @@
+/target/
+*.rs.bk
+__pycache__/
+*.py[cod]
+.mypy_cache/
+sdk/python/dist/
+sdk/python/build/
+sdk/python/*.egg-info/
+npm/coldanvil/node_modules/

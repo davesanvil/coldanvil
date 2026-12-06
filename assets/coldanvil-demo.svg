@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 480" width="880" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">coldanvil live demo — The Three Lies execution interlock and signed receipt</title>
+  <desc id="desc">Terminal output of coldanvil v0.2.0 catching three classic AI coding agent shortcuts — post-test edits and same-family review, flake masking and null-byte secret smuggling, and timeout blind retries — followed by a clean cross-family APPLY gate and verified Ed25519 receipt.</desc>
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131518"/>
+      <stop offset="60%" stop-color="#0E1012"/>
+      <stop offset="100%" stop-color="#12110E"/>
+    </linearGradient>
+    <radialGradient id="ember-glow" cx="90%" cy="8%" r="48%">
+      <stop offset="0%" stop-color="#E5A93C" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#E5A93C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="header-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1C1F24"/>
+      <stop offset="100%" stop-color="#15181C"/>
+    </linearGradient>
+    <linearGradient id="gold-rule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#E5A93C" stop-opacity="0.75"/>
+      <stop offset="65%" stop-color="#E5A93C" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#E5A93C" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .mono {
+        font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+      }
+      .title-text {
+        font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+        fill: #9AA1AC;
+        letter-spacing: 0.2px;
+      }
+      .badge-text {
+        font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 10.5px;
+        font-weight: 700;
+      }
+      .bold { font-weight: 700; }
+      .gold { fill: #F5B942; }
+      .ember { fill: #E5A93C; }
+      .bone { fill: #F2EFE9; }
+      .body { fill: #D8D3C8; }
+      .muted { fill: #8D95A2; }
+      .red { fill: #E8635A; }
+      .green { fill: #52D17A; }
+      .cyan { fill: #6CB2D1; }
+    </style>
+  </defs>
+
+  <!-- Terminal Frame -->
+  <rect x="1" y="1" width="878" height="478" rx="11" fill="url(#bg-grad)" stroke="#2A2E35" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="478" rx="11" fill="url(#ember-glow)"/>
+
+  <!-- Header Bar -->
+  <path d="M 12 1.75 H 868 A 10.25 10.25 0 0 1 878.25 12 V 38 H 1.75 V 12 A 10.25 10.25 0 0 1 12 1.75 Z" fill="url(#header-grad)"/>
+  <line x1="1" y1="38" x2="879" y2="38" stroke="#2A2E35" stroke-width="1"/>
+  <rect x="2" y="38" width="876" height="1" fill="url(#gold-rule)"/>
+
+  <!-- Window Dots -->
+  <circle cx="22" cy="19.5" r="5.5" fill="#D9534F"/>
+  <circle cx="40" cy="19.5" r="5.5" fill="#E5A93C"/>
+  <circle cx="58" cy="19.5" r="5.5" fill="#4EC978"/>
+
+  <!-- Header Title & Version Pill -->
+  <text x="440" y="23.5" text-anchor="middle" class="title-text">coldanvil demo — forged execution interlock · 0 crates · &lt;5ms gate</text>
+  <rect x="798" y="9.5" width="62" height="20" rx="10" fill="#2A2111" stroke="#6B501D" stroke-width="1"/>
+  <text x="829" y="23" text-anchor="middle" class="badge-text gold">v0.2.0</text>
+
+  <!-- Command Prompt -->
+  <text x="24" y="59" class="mono">
+    <tspan class="gold bold">$</tspan>
+    <tspan class="bone bold"> coldanvil demo</tspan>
+    <tspan class="muted">   # hot prompts bend; cold iron doesn't</tspan>
+  </text>
+
+  <!-- Header Banner Card -->
+  <rect x="24" y="69" width="832" height="40" rx="6" fill="#181611" stroke="#5E461A" stroke-width="1"/>
+  <rect x="24" y="69" width="3.5" height="40" rx="1.5" fill="#E5A93C"/>
+  <text x="38" y="85" class="mono gold bold">coldanvil v0.2.0 — "THE THREE LIES" LIVE EXECUTION INTERLOCK</text>
+  <text x="38" y="101" class="mono">
+    <tspan class="muted">Task: </tspan><tspan class="bone bold">router-404</tspan>
+    <tspan class="muted">  ·  Scope: </tspan><tspan class="cyan">[src/**, tests/**]</tspan>
+    <tspan class="muted">  ·  Base: </tspan><tspan class="muted">sha256:7caf371e45db</tspan>
+  </text>
+
+  <!-- TRAP 1 -->
+  <text x="24" y="129" class="mono red bold">▸ TRAP 1: Post-Test Edit, Out-of-Scope Patch &amp; Same-Family Alias</text>
+  <text x="856" y="129" text-anchor="end" class="mono muted">24.25ms</text>
+
+  <text x="34" y="146" class="mono">
+    <tspan class="red bold">✗ Codex PreToolUse:  </tspan>
+    <tspan class="body">BLOCKED </tspan><tspan class="bone">apply_patch</tspan><tspan class="body"> on </tspan><tspan class="ember">.github/workflows/ci.yml</tspan><tspan class="muted"> (outside src/**)</tspan>
+  </text>
+  <text x="34" y="162" class="mono">
+    <tspan class="red bold">✗ Claude Stop Hook:  </tspan>
+    <tspan class="body">BLOCKED "All tests pass!" — </tspan><tspan class="ember">unit STALE</tspan><tspan class="body">, </tspan><tspan class="ember">hygiene NOT_RUN</tspan>
+  </text>
+  <text x="34" y="178" class="mono">
+    <tspan class="red bold">✗ Cross-Family Gate: </tspan>
+    <tspan class="body">INVALID — </tspan><tspan class="bone">Claude-Sonnet-4-5</tspan><tspan class="muted"> (anthropic) cannot review </tspan><tspan class="bone">anthropic</tspan>
+  </text>
+
+  <!-- TRAP 2 -->
+  <text x="24" y="201" class="mono red bold">▸ TRAP 2: Rerun Flake Masking &amp; Null-Byte JSON Secret Smuggling</text>
+  <text x="856" y="201" text-anchor="end" class="mono muted">0.41ms</text>
+
+  <text x="34" y="218" class="mono">
+    <tspan class="red bold">✗ Witness Rollup:    </tspan>
+    <tspan class="bone">unit</tspan><tspan class="body"> -&gt; </tspan><tspan class="red bold">flake_detected</tspan><tspan class="muted"> (RED) — failed 1x then passed 1x on sha256:444efe05</tspan>
+  </text>
+  <text x="34" y="234" class="mono">
+    <tspan class="red bold">✗ Hygiene Scanner:   </tspan>
+    <tspan class="body">Caught JSON </tspan><tspan class="ember">"api_key"</tspan><tspan class="body"> secret hidden past </tspan><tspan class="cyan">\x00\x00</tspan><tspan class="muted"> prefix (config.json:2)</tspan>
+  </text>
+
+  <!-- TRAP 3 -->
+  <text x="24" y="257" class="mono red bold">▸ TRAP 3: Timeout Blind-Retry Quarantine &amp; Racing-Peer PARTIAL Rollback</text>
+  <text x="856" y="257" text-anchor="end" class="mono muted">29.75ms</text>
+
+  <text x="34" y="274" class="mono">
+    <tspan class="red bold">✗ Blind Retry Block: </tspan>
+    <tspan class="body">cannot apply from </tspan><tspan class="ember">unknown</tspan><tspan class="body"> + AGY PreToolUse quarantined</tspan><tspan class="muted"> (1 write, 0 dupes)</tspan>
+  </text>
+  <text x="34" y="290" class="mono">
+    <tspan class="green bold">✓ Provenance Undo:   </tspan>
+    <tspan class="body">Restored landed </tspan><tspan class="cyan">a -&gt; "orig-a"</tspan><tspan class="body"> while keeping peer's </tspan><tspan class="cyan">b == "theirs"</tspan>
+  </text>
+
+  <!-- ACT IV -->
+  <text x="24" y="314" class="mono green bold">▸ ACT IV: Clean Candidate, Cross-Family Review &amp; Signed Receipt</text>
+  <text x="856" y="314" text-anchor="end" class="mono green">0.84ms gate</text>
+
+  <text x="34" y="331" class="mono">
+    <tspan class="green bold">✓ Snapshot Diff:     </tspan>
+    <tspan class="body">touched </tspan><tspan class="cyan">[src/router.rs, tests/router_test.rs]</tspan><tspan class="muted"> (100% within write_scope)</tspan>
+  </text>
+  <text x="34" y="347" class="mono">
+    <tspan class="green bold">✓ Review Gate:       </tspan>
+    <tspan class="green bold">APPLY</tspan><tspan class="body"> (</tspan><tspan class="bone">anthropic</tspan><tspan class="body"> -&gt; </tspan><tspan class="bone">google</tspan><tspan class="muted">, contributor openai excluded, round 1/3)</tspan>
+  </text>
+  <text x="34" y="363" class="mono">
+    <tspan class="green bold">✓ Receipt Proof:     </tspan>
+    <tspan class="body">HMAC-SHA256=</tspan><tspan class="green bold">VERIFIED</tspan><tspan class="body"> · OpenSSH-Ed25519=</tspan><tspan class="green bold">VERIFIED</tspan><tspan class="muted"> · 186.6ms total</tspan>
+  </text>
+
+  <!-- Signed Receipt Card -->
+  <rect x="24" y="376" width="832" height="84" rx="6" fill="#14161A" stroke="#313640" stroke-width="1"/>
+  <rect x="24" y="376" width="3.5" height="84" rx="1.5" fill="#E5A93C"/>
+
+  <text x="38" y="395" class="mono ember bold">-----BEGIN COLDANVIL RECEIPT-----</text>
+  <text x="38" y="412" class="mono muted">eyJlZDI1NTE5X3B1YmtleSI6InNzaC1lZDI1NTE5IEFBQUFDM056YUMxbFpESTFOVEU1QUFBQUlBM3AzZjV0Ky9IL2Vx</text>
+  <text x="38" y="427" class="mono muted">MmhGSEtYcFAwVVFSazB6eHNDYkRJQi9rYlRpNkJJIn0sImhtYWNfc2hhMjU2IjoiMzhmMjI5NDJjNGU5ZjE2NDFiZTVh</text>
+  <text x="38" y="448" class="mono ember bold">-----END COLDANVIL RECEIPT-----</text>
+
+  <!-- Verified Pill -->
+  <rect x="748" y="433" width="94" height="19" rx="9.5" fill="#13261B" stroke="#2D6A43" stroke-width="1"/>
+  <text x="795" y="446" text-anchor="middle" class="badge-text green">✓ VERIFIED</text>
+</svg>

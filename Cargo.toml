@@ -1,0 +1,22 @@
+[package]
+name = "coldanvil"
+version = "0.2.0"
+edition = "2021"
+description = "Mechanical execution interlocks, O_NOFOLLOW Merkle digests, cross-family review gates, CAS rollback journals, and signed receipts for AI agents."
+license = "MIT"
+
+[lib]
+name = "coldanvil"
+path = "src/lib.rs"
+
+[[bin]]
+name = "coldanvil"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external dependencies by design: deterministic <2s builds, zero supply-chain surface, <3ms hook startup.
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,21 @@
+name: coldanvil
+description: Build coldanvil from zero-dependency Rust source and run deterministic hygiene or gate checks
+inputs:
+  args:
+    description: Arguments passed to coldanvil (defaults to 'hygiene .')
+    required: false
+    default: "hygiene ."
+runs:
+  using: composite
+  steps:
+    - name: Build coldanvil release binary
+      shell: bash
+      run: cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
+    - name: Run coldanvil
+      shell: bash
+      env:
+        COLDANVIL_ARGS: ${{ inputs.args }}
+      run: |
+        set -euo pipefail
+        read -r -a argv <<< "$COLDANVIL_ARGS"
+        "${{ github.action_path }}/target/release/coldanvil" "${argv[@]}"

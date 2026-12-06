@@ -1,0 +1,6 @@
+{
+  "name": "coldanvil",
+  "version": "0.2.0",
+  "description": "Mechanical execution interlocks, O_NOFOLLOW Merkle digests, cross-family review gates, CAS rollback journals, and signed PR receipts.",
+  "hooks": "../hooks.json"
+}

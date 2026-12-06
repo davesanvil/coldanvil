@@ -1,0 +1,5 @@
+{
+  "name": "coldanvil",
+  "version": "0.2.0",
+  "description": "Mechanical execution interlocks, frozen-digest check witnessing, cross-family review gates, CAS rollback journals, and signed PR receipts."
+}
