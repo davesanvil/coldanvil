@@ -7,14 +7,20 @@
 
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::brand::{cli_name, receipt_banner_token, VERSION};
-use crate::crypto::{base64_decode, base64_encode, ct_eq, hmac_sha256_hex, sha256_prefixed};
+use crate::crypto::{
+    base64_decode, base64_encode, ct_eq, hex_encode, hmac_sha256_hex, random_bytes_32,
+    sha256_prefixed,
+};
+use crate::freeze::freeze_workspace;
+use crate::gate::LedgerGate;
 use crate::hygiene::{scan_text, Finding};
 use crate::json::Json;
-use crate::ledger::now_epoch_ms;
+use crate::ledger::{now_epoch_ms, Ledger};
+use crate::witness::{record_matches_binding, render_report, rollup_from_ledger, Overall};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptCheckEntry {
@@ -91,6 +97,99 @@ impl fmt::Display for ReceiptError {
 
 impl std::error::Error for ReceiptError {}
 
+/// Builds receipt fields only from what the ledger recorded: the latest gate decision of the
+/// active handoff for the live tree, which must be `apply`, and the check runs behind it.
+/// `commit_sha` is the caller's label and is not checked against the tree.
+pub fn receipt_from_ledger(ledger: &Ledger, commit_sha: &str) -> Result<ReceiptInput, String> {
+    let state = LedgerGate::new(ledger)
+        .load_state()
+        .map_err(|e| e.to_string())?
+        .ok_or("no active handoff: a receipt needs a gate decision")?;
+    let live = freeze_workspace(&ledger.workspace_root, &[])
+        .map_err(|e| e.to_string())?
+        .digest;
+    let records = ledger.read_verified().map_err(|e| e.to_string())?;
+    let field = |payload: &Json, key: &str| -> Result<String, String> {
+        payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("ledger record is missing '{}'", key))
+    };
+
+    let decision = records
+        .iter()
+        .rev()
+        .take_while(|r| r.kind != "handoff_locked")
+        .find(|r| {
+            r.kind == "gate_evaluated"
+                && r.payload.get("candidate_digest").and_then(|v| v.as_str()) == Some(&live)
+        })
+        .ok_or("no gate decision is recorded for the current tree")?;
+    let kind = field(
+        decision.payload.get("decision").unwrap_or(&Json::Null),
+        "kind",
+    )?;
+    if kind != "apply" {
+        return Err(format!(
+            "the latest gate decision for the current tree is '{}', not 'apply'",
+            kind
+        ));
+    }
+
+    let report = rollup_from_ledger(ledger, &state.handoff.required_checks, &live)
+        .map_err(|e| e.to_string())?;
+    if report.overall != Overall::Green {
+        return Err(format!(
+            "evidence for the current tree is not green:\n{}",
+            render_report(&report)
+        ));
+    }
+    let mut checks = Vec::new();
+    for grade in &report.results {
+        let run = records
+            .iter()
+            .rev()
+            .find(|r| {
+                r.kind == "check_witnessed"
+                    && r.payload.get("check_id").and_then(|v| v.as_str()) == Some(&grade.check_id)
+                    && r.payload.get("tree_digest").and_then(|v| v.as_str()) == Some(&live)
+                    && record_matches_binding(r, &state.check_commands)
+            })
+            .ok_or_else(|| format!("no recorded run for check '{}'", grade.check_id))?;
+        checks.push(ReceiptCheckEntry {
+            check_id: grade.check_id.clone(),
+            status: grade.status.as_str().to_string(),
+            duration_ms: run
+                .payload
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            output_sha256: field(&run.payload, "output_sha256")?,
+        });
+    }
+
+    Ok(ReceiptInput {
+        task_id: state.handoff.task_id,
+        commit_sha: commit_sha.to_string(),
+        base_digest: state.base_digest,
+        tree_digest: live,
+        overall_evidence: report.overall.as_str().to_string(),
+        gate_decision: kind,
+        round: decision
+            .payload
+            .get("round")
+            .and_then(|v| v.as_u64())
+            .ok_or("ledger record is missing 'round'")? as u32,
+        author: field(&decision.payload, "author")?,
+        author_family: field(&decision.payload, "author_family")?,
+        reviewer: field(&decision.payload, "reviewer")?,
+        reviewer_family: field(&decision.payload, "reviewer_family")?,
+        checks,
+        ledger_head: ledger.head_hash().map_err(|e| e.to_string())?,
+    })
+}
+
 /// Issues a hygiene-scrubbed, HMAC-SHA256 (and optional OpenSSH Ed25519) signed receipt block.
 pub fn issue_receipt(
     input: &ReceiptInput,
@@ -145,10 +244,10 @@ pub fn issue_receipt(
     let hmac_signature = hmac_sha256_hex(hmac_key, payload_json.as_bytes());
 
     let (ed25519_pubkey, ed25519_ssh_sig) = match ed25519_key_dir {
-        Some(dir) => match sign_ed25519_openssh(dir, &brand, payload_json.as_bytes()) {
-            Ok((pk, sig)) => (Some(pk), Some(sig)),
-            Err(_) => (None, None),
-        },
+        Some(dir) => {
+            let (pk, sig) = sign_ed25519_openssh(dir, &brand, payload_json.as_bytes())?;
+            (Some(pk), Some(sig))
+        }
         None => (None, None),
     };
 
@@ -223,10 +322,23 @@ pub fn issue_receipt(
     })
 }
 
-/// Extracts and cryptographically verifies a `-----BEGIN <BRAND> RECEIPT-----` block.
+/// Verifies a receipt with the repository's own HMAC key. An embedded Ed25519 signature is
+/// reported as not verified, because nothing here says whose key made it.
 pub fn verify_receipt(
     text_containing_armor: &str,
     hmac_key: Option<&[u8; 32]>,
+) -> Result<VerifiedReceipt, ReceiptError> {
+    verify_receipt_with_signers(text_containing_armor, hmac_key, None)
+}
+
+/// Extracts and cryptographically verifies a `-----BEGIN <BRAND> RECEIPT-----` block.
+///
+/// `allowed_signers` is an OpenSSH allowed-signers file. When given, the receipt must carry an
+/// Ed25519 signature made by a key in that file; the public key inside the receipt is ignored.
+pub fn verify_receipt_with_signers(
+    text_containing_armor: &str,
+    hmac_key: Option<&[u8; 32]>,
+    allowed_signers: Option<&Path>,
 ) -> Result<VerifiedReceipt, ReceiptError> {
     let (banner_name, b64_body) = extract_armor_body(text_containing_armor)?;
     if banner_name.is_empty() {
@@ -276,24 +388,23 @@ pub fn verify_receipt(
     }
 
     let mut ed25519_verified = false;
-    if let (Some(pubkey), Some(sig_b64)) = (
-        env_json.get("ed25519_pubkey").and_then(|v| v.as_str()),
-        env_json.get("ed25519_sshsig_b64").and_then(|v| v.as_str()),
-    ) {
+    if let Some(signers) = allowed_signers {
+        let sig_b64 = env_json
+            .get("ed25519_sshsig_b64")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ReceiptError::SignatureInvalid("receipt has no Ed25519 signature".to_string())
+            })?;
         let sig_bytes = base64_decode(sig_b64).map_err(ReceiptError::InvalidArmor)?;
         let sig_pem =
             String::from_utf8(sig_bytes).map_err(|e| ReceiptError::InvalidArmor(e.to_string()))?;
-        let cli_ns = payload
-            .get("cli")
-            .and_then(|v| v.as_str())
-            .unwrap_or("coldanvil");
-        verify_ed25519_openssh(pubkey, cli_ns, payload_str.as_bytes(), &sig_pem)?;
+        verify_ed25519_openssh(signers, &cli_name(), payload_str.as_bytes(), &sig_pem)?;
         ed25519_verified = true;
     }
 
     if !hmac_verified && !ed25519_verified {
         return Err(ReceiptError::SignatureInvalid(
-            "no verification key supplied and no embedded Ed25519 signature present".to_string(),
+            "no HMAC key or allowed-signers file supplied to verify against".to_string(),
         ));
     }
 
@@ -394,61 +505,77 @@ fn sign_ed25519_openssh(
     Ok((pub_line, sig_pem))
 }
 
+/// A new `0700` directory under the system temp dir with an unpredictable name, removed on drop.
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn new() -> Result<Self, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "{}_verify_{}",
+            cli_name(),
+            hex_encode(&random_bytes_32()?)
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // Not recursive, so this fails if the path already exists.
+        builder.create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn verify_ed25519_openssh(
-    pubkey_line: &str,
+    allowed_signers: &Path,
     namespace: &str,
     payload: &[u8],
     sig_pem: &str,
 ) -> Result<(), ReceiptError> {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "anvil_verify_{}_{}",
-        std::process::id(),
-        now_epoch_ms()
-    ));
-    fs::create_dir_all(&tmp_dir).map_err(|e| ReceiptError::Io(e.to_string()))?;
-    let allowed = tmp_dir.join("allowed_signers");
-    let sig_file = tmp_dir.join("receipt.sig");
-
-    // Extract `<keytype> <base64>` from `pubkey_line`
-    let parts: Vec<&str> = pubkey_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(ReceiptError::InvalidArmor("invalid ed25519_pubkey".to_string()));
-    }
-    let principal = "receipt@example.com";
-    let allowed_line = format!("{} {} {}\n", principal, parts[0], parts[1]);
-    fs::write(&allowed, allowed_line).map_err(|e| ReceiptError::Io(e.to_string()))?;
-    fs::write(&sig_file, sig_pem).map_err(|e| ReceiptError::Io(e.to_string()))?;
-
     use std::io::Write;
     use std::process::Stdio;
+    let io = |e: std::io::Error| ReceiptError::Io(e.to_string());
+
+    let tmp = PrivateTempDir::new().map_err(io)?;
+    let sig_file = tmp.0.join("receipt.sig");
+    fs::write(&sig_file, sig_pem).map_err(io)?;
+
+    let found = Command::new("ssh-keygen")
+        .args(["-Y", "find-principals", "-f"])
+        .arg(allowed_signers)
+        .arg("-s")
+        .arg(&sig_file)
+        .output()
+        .map_err(io)?;
+    let principals = String::from_utf8_lossy(&found.stdout).to_string();
+    let principal = principals.lines().next().unwrap_or("").trim();
+    if !found.status.success() || principal.is_empty() {
+        return Err(ReceiptError::SignatureInvalid(
+            "the signing key is not in the allowed-signers file".to_string(),
+        ));
+    }
+
     let mut child = Command::new("ssh-keygen")
-        .args([
-            "-Y",
-            "verify",
-            "-f",
-            allowed.to_str().unwrap_or(""),
-            "-I",
-            principal,
-            "-n",
-            namespace,
-            "-s",
-            sig_file.to_str().unwrap_or(""),
-        ])
+        .args(["-Y", "verify", "-f"])
+        .arg(allowed_signers)
+        .args(["-I", principal, "-n", namespace, "-s"])
+        .arg(&sig_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| ReceiptError::Io(e.to_string()))?;
-
+        .map_err(io)?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(payload);
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| ReceiptError::Io(e.to_string()))?;
-    let _ = fs::remove_dir_all(&tmp_dir);
-
+    let out = child.wait_with_output().map_err(io)?;
     if !out.status.success() {
         return Err(ReceiptError::SignatureInvalid(format!(
             "Ed25519 SSHSIG verification failed: {}",

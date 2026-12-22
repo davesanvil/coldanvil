@@ -13,13 +13,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+use crate::brand::cli_name;
 use crate::crypto::is_valid_sha256_digest;
 use crate::freeze::freeze_workspace;
+use crate::gate::LedgerGate;
 use crate::json::Json;
-use crate::ledger::{Ledger, LedgerError};
+use crate::ledger::{Ledger, LedgerError, LedgerRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -422,6 +426,90 @@ pub fn render_report(report: &EvidenceReport) -> String {
     lines.join("\n")
 }
 
+/// Reads the `[checks]` table of `<brand>.toml`: lines of the form `id = { run = "command" }`.
+/// A missing file means no checks are configured. Anything in the table that is not understood
+/// is an error rather than an unbound check.
+pub fn load_check_commands(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let name = format!("{}.toml", cli_name());
+    let text = match fs::read_to_string(root.join(&name)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{}: {}", name, e)),
+    };
+    let mut commands = BTreeMap::new();
+    let mut in_checks = false;
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_checks = line == "[checks]";
+            continue;
+        }
+        if !in_checks {
+            continue;
+        }
+        let (id, run) = parse_check_line(line).ok_or_else(|| {
+            format!("{}:{}: expected `id = {{ run = \"command\" }}`", name, idx + 1)
+        })?;
+        validate_check_id(&id).map_err(|e| format!("{}:{}: {}", name, idx + 1, e))?;
+        if commands.insert(id.clone(), run).is_some() {
+            return Err(format!("{}:{}: duplicate check '{}'", name, idx + 1, id));
+        }
+    }
+    Ok(commands)
+}
+
+fn parse_check_line(line: &str) -> Option<(String, String)> {
+    let (id, rest) = line.split_once('=')?;
+    let id = id.trim().trim_matches('"').to_string();
+    let body = rest.trim().strip_prefix('{')?.trim_start();
+    let body = body.strip_prefix("run")?.trim_start();
+    let body = body.strip_prefix('=')?.trim_start().strip_prefix('"')?;
+    let mut run = String::new();
+    let mut chars = body.chars();
+    loop {
+        match chars.next()? {
+            '"' => break,
+            '\\' => match chars.next()? {
+                c @ ('"' | '\\') => run.push(c),
+                _ => return None,
+            },
+            c => run.push(c),
+        }
+    }
+    let tail = chars.as_str().trim_start().strip_prefix('}')?.trim_start();
+    ((tail.is_empty() || tail.starts_with('#')) && !run.trim().is_empty()).then_some((id, run))
+}
+
+/// The argv used to run a configured check command.
+pub fn bound_argv(run: &str) -> Vec<String> {
+    ["/bin/sh", "-c", run].map(String::from).to_vec()
+}
+
+fn argv_matches_binding<'a>(argv: impl Iterator<Item = &'a str> + Clone, run: &str) -> bool {
+    // Word-by-word argv means the same as the command only if a shell would not interpret it.
+    let plain = run
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " _-./:,@%+".contains(c));
+    (plain && argv.clone().eq(run.split_whitespace())) || argv.eq(["/bin/sh", "-c", run])
+}
+
+/// False when `rec` witnessed a bound check by running some other command, for example before
+/// the handoff was locked.
+pub(crate) fn record_matches_binding(
+    rec: &LedgerRecord,
+    bindings: &BTreeMap<String, String>,
+) -> bool {
+    let id = rec.payload.get("check_id").and_then(|v| v.as_str());
+    let Some(run) = id.and_then(|id| bindings.get(id)) else {
+        return true;
+    };
+    let argv = rec.payload.get("command").and_then(|v| v.as_array());
+    argv.is_some_and(|a| argv_matches_binding(a.iter().map(|v| v.as_str().unwrap_or("")), run))
+}
+
 /// Executes a real check command (`witness <check_id> -- <cmd...>`), captures stdout+stderr,
 /// wall-clock duration, and `O_NOFOLLOW` pre/post `tree_digest`, and appends a signed ledger record.
 pub fn witness_command(
@@ -434,6 +522,17 @@ pub fn witness_command(
         return Err(LedgerError::Io(
             "witness command requires at least an executable name".to_string(),
         ));
+    }
+
+    if let Some(state) = LedgerGate::new(ledger).load_state()? {
+        if let Some(run) = state.check_commands.get(check_id) {
+            if !argv_matches_binding(command_argv.iter().map(String::as_str), run) {
+                return Err(LedgerError::Io(format!(
+                    "check '{}' is locked to the command `{}`",
+                    check_id, run
+                )));
+            }
+        }
     }
 
     let pre_snap =
@@ -526,6 +625,10 @@ pub fn rollup_from_ledger(
     }
 
     let records = ledger.read_verified()?;
+    let bindings = LedgerGate::new(ledger)
+        .load_state()?
+        .map(|s| s.check_commands)
+        .unwrap_or_default();
 
     #[derive(Default)]
     struct CheckHistory {
@@ -537,7 +640,7 @@ pub fn rollup_from_ledger(
 
     let mut histories: BTreeMap<String, CheckHistory> = BTreeMap::new();
     for rec in &records {
-        if rec.kind != "check_witnessed" {
+        if rec.kind != "check_witnessed" || !record_matches_binding(rec, &bindings) {
             continue;
         }
         let Some(cid) = rec.payload.get("check_id").and_then(|v| v.as_str()) else {

@@ -21,25 +21,13 @@ Running `coldanvil init` writes ready-to-use lifecycle hooks, or this repository
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit|mcp__.*",
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*",
         "hooks": [
           {
             "type": "command",
             "command": "coldanvil hook claude pre-tool",
             "timeout": 5,
             "onFailure": "block"
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Bash|Edit|Write|MultiEdit|mcp__.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "coldanvil hook claude post-tool",
-            "timeout": 10
           }
         ]
       }
@@ -61,8 +49,10 @@ Running `coldanvil init` writes ready-to-use lifecycle hooks, or this repository
 
 ## Google Antigravity (`.agents/hooks.json`)
 
-See [`hooks.json`](../hooks.json) for the complete `SessionStart`, `PreToolUse`, `PostToolUse`, and `Stop` configuration.
+See [`hooks.json`](../hooks.json) for the complete `SessionStart`, `PreToolUse`, and `Stop` configuration.
 
 ## OpenAI Codex CLI (`.codex/config.toml`)
 
-Parses multi-file `apply_patch` payloads to enforce `write_scope` before hunks land on disk, records `PostToolUse` check runs, and blocks `Stop` when required checks are `not_run`, `stale_digest`, or `flake_detected`.
+Parses multi-file `apply_patch` payloads to enforce `write_scope` before hunks land on disk, and blocks `Stop` when required checks are `not_run`, `stale_digest`, or `flake_detected`.
+
+Only `coldanvil witness` records check results. Where the hooks stop short is in the [threat model](../README.md#threat-model).

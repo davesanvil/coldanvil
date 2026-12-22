@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -19,10 +19,12 @@ use coldanvil::hygiene::{load_denylist, scan_repo};
 use coldanvil::json::Json;
 use coldanvil::ledger::{atomic_write_bytes, Ledger};
 use coldanvil::receipt::{
-    issue_receipt, verify_receipt, ReceiptCheckEntry, ReceiptInput,
+    issue_receipt, receipt_from_ledger, verify_receipt_with_signers,
 };
 use coldanvil::tx::{Change, Executor, KvTarget};
-use coldanvil::witness::{render_report, rollup_from_ledger, witness_command};
+use coldanvil::witness::{
+    bound_argv, load_check_commands, render_report, rollup_from_ledger, witness_command,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -81,13 +83,15 @@ USAGE:
   {bin} init [--root <dir>]                     Write {bin}.toml + Claude Code, AGY, and Codex hook configs
   {bin} freeze [--scope <globs>] [--json]       Compute O_NOFOLLOW UTF-8 Merkle workspace digest
   {bin} handoff init --task <id> --owner <who> --scope <globs> --require <checks>
-  {bin} witness <check_id> -- <cmd...>          Execute check first-hand & bind blob to live tree digest
+  {bin} handoff clear --reason <text>           End the active handoff (interactive terminal only)
+  {bin} witness <check_id> [-- <cmd...>]        Execute check first-hand & bind blob to live tree digest
   {bin} gate --author <id> --author-family <f> --reviewer <id> --reviewer-family <f> [--verdict <v>]
   {bin} status [--root <dir>]                   Render ledger integrity, touched paths & evidence rollup
   {bin} hygiene [--denylist <file>] [<root>]    Scan tracked files & HEAD commits for leaks/secrets/IPs
   {bin} tx <apply|reconcile|rollback|status> --id <id> [--write <k=v>] [--ttl <s>]
   {bin} hook <claude|agy|codex> <session-start|pre-tool|post-tool|stop>
-  {bin} receipt [--verify [<file>]] [--markdown] [--ed25519]
+  {bin} receipt [--commit <sha>] [--markdown] [--ed25519]
+  {bin} receipt --verify [<file>] [--allowed-signers <file>]
   {bin} bench [--iters <n>]                     Benchmark sub-millisecond freeze + gate + hook latency",
         bin = bin,
         ver = VERSION
@@ -116,8 +120,7 @@ fn cmd_init(bin: &str, args: &[String]) -> Result<u8, String> {
         r#"{{
   "hooks": {{
     "SessionStart": [{{ "hooks": [{{ "type": "command", "command": "{bin} hook claude session-start" }}] }}],
-    "PreToolUse": [{{ "matcher": "Bash|Edit|Write|MultiEdit|mcp__.*", "hooks": [{{ "type": "command", "command": "{bin} hook claude pre-tool", "timeout": 5, "onFailure": "block" }}] }}],
-    "PostToolUse": [{{ "matcher": "Bash|Edit|Write|MultiEdit|mcp__.*", "hooks": [{{ "type": "command", "command": "{bin} hook claude post-tool", "timeout": 10 }}] }}],
+    "PreToolUse": [{{ "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*", "hooks": [{{ "type": "command", "command": "{bin} hook claude pre-tool", "timeout": 5, "onFailure": "block" }}] }}],
     "Stop": [{{ "hooks": [{{ "type": "command", "command": "{bin} hook claude stop", "timeout": 15 }}] }}]
   }}
 }}
@@ -132,8 +135,7 @@ fn cmd_init(bin: &str, args: &[String]) -> Result<u8, String> {
     "SessionStart": [{{ "type": "command", "command": "{bin} hook agy session-start", "timeout": 5 }}]
   }},
   "interlock-tools": {{
-    "PreToolUse": [{{ "matcher": "run_command|write_file|edit_file|replace_file_content|call_mcp_tool|mcp_.*", "hooks": [{{ "type": "command", "command": "{bin} hook agy pre-tool", "timeout": 5 }}] }}],
-    "PostToolUse": [{{ "matcher": "run_command|write_file|edit_file|replace_file_content|call_mcp_tool|mcp_.*", "hooks": [{{ "type": "command", "command": "{bin} hook agy post-tool", "timeout": 10 }}] }}]
+    "PreToolUse": [{{ "matcher": "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_.*", "hooks": [{{ "type": "command", "command": "{bin} hook agy pre-tool", "timeout": 5 }}] }}]
   }},
   "interlock-stop": {{
     "Stop": [{{ "type": "command", "command": "{bin} hook agy stop", "timeout": 15 }}]
@@ -212,8 +214,10 @@ fn cmd_freeze(args: &[String]) -> Result<u8, String> {
 }
 
 fn cmd_handoff(args: &[String]) -> Result<u8, String> {
-    if args.first().map(|s| s.as_str()) != Some("init") {
-        return Err("usage: handoff init --task <id> --owner <owner> --scope <globs> --require <checks>".to_string());
+    match args.first().map(|s| s.as_str()) {
+        Some("init") => {}
+        Some("clear") => return cmd_handoff_clear(&args[1..]),
+        _ => return Err("usage: handoff init --task <id> --owner <owner> --scope <globs> --require <checks> | handoff clear --reason <text>".to_string()),
     }
     let root = parse_root(&args[1..]);
     let mut task_id = String::new();
@@ -276,6 +280,18 @@ fn cmd_handoff(args: &[String]) -> Result<u8, String> {
     }
 
     let ledger = Ledger::open(&root).map_err(|e| e.to_string())?;
+    let commands = load_check_commands(&ledger.workspace_root)?;
+    let unbound: Vec<&String> = required_checks
+        .iter()
+        .filter(|id| !commands.contains_key(*id))
+        .collect();
+    if !unbound.is_empty() {
+        return Err(format!(
+            "no command configured for {:?}: add `id = {{ run = \"command\" }}` under [checks] in {}.toml",
+            unbound,
+            cli_name()
+        ));
+    }
     let gate_ctrl = LedgerGate::new(&ledger);
     let st = gate_ctrl
         .lock_handoff(
@@ -299,19 +315,75 @@ fn cmd_handoff(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Asks a person at a terminal to retype `expected`. An agent's piped shell cannot answer.
+fn confirm_at_terminal(what: &str, expected: &str) -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err("this needs a person at an interactive terminal".to_string());
+    }
+    eprintln!("{}\nType {:?} to confirm:", what, expected);
+    let mut typed = String::new();
+    io::stdin().read_line(&mut typed).map_err(|e| e.to_string())?;
+    if typed.trim() != expected {
+        return Err("not confirmed; nothing changed".to_string());
+    }
+    Ok(())
+}
+
+fn cmd_handoff_clear(args: &[String]) -> Result<u8, String> {
+    let root = parse_root(args);
+    let reason = args
+        .windows(2)
+        .find(|w| w[0] == "--reason")
+        .map(|w| w[1].trim())
+        .filter(|r| !r.is_empty())
+        .ok_or("usage: handoff clear --reason <text> [--root <dir>]")?;
+    let ledger = Ledger::open(&root).map_err(|e| e.to_string())?;
+    if let Err(e) = ledger.read_verified() {
+        confirm_at_terminal(
+            &format!("The ledger does not verify: {}\nIt will be archived and a new one started.", e),
+            "reset",
+        )?;
+        let archive = ledger.archive_and_reset(reason).map_err(|e| e.to_string())?;
+        println!("Archived the old ledger to {}", archive.display());
+        return Ok(0);
+    }
+    let gate_ctrl = LedgerGate::new(&ledger);
+    let task = match gate_ctrl.load_state() {
+        Ok(Some(st)) => st.handoff.task_id,
+        Ok(None) => return Err("no active handoff".to_string()),
+        Err(e) => {
+            eprintln!("warning: {}", e);
+            "clear".to_string()
+        }
+    };
+    confirm_at_terminal("This ends the active handoff without a passing gate.", &task)?;
+    gate_ctrl.clear_handoff(reason).map_err(|e| e.to_string())?;
+    println!("Cleared handoff '{}'", task);
+    Ok(0)
+}
+
 fn cmd_witness(args: &[String]) -> Result<u8, String> {
     if args.is_empty() {
-        return Err("usage: witness <check_id> [--root <dir>] -- <cmd...>".to_string());
+        return Err("usage: witness <check_id> [--root <dir>] [-- <cmd...>]".to_string());
     }
     let check_id = &args[0];
-    let sep = args
-        .iter()
-        .position(|a| a == "--")
-        .ok_or_else(|| "missing `--` before command in `witness`".to_string())?;
-    let root = parse_root(&args[1..sep]);
-    let cmd_argv = &args[sep + 1..];
+    let sep = args.iter().position(|a| a == "--");
+    let root = parse_root(&args[1..sep.unwrap_or(args.len())]);
     let ledger = Ledger::open(&root).map_err(|e| e.to_string())?;
-    let out = witness_command(&ledger, check_id, cmd_argv).map_err(|e| e.to_string())?;
+    let cmd_argv = match sep {
+        Some(i) => args[i + 1..].to_vec(),
+        None => {
+            let commands = match LedgerGate::new(&ledger).load_state().map_err(|e| e.to_string())? {
+                Some(st) => st.check_commands,
+                None => load_check_commands(&ledger.workspace_root)?,
+            };
+            let run = commands
+                .get(check_id)
+                .ok_or_else(|| format!("no command configured for '{}'; pass one after `--`", check_id))?;
+            bound_argv(run)
+        }
+    };
+    let out = witness_command(&ledger, check_id, &cmd_argv).map_err(|e| e.to_string())?;
     let badge = if out.exit_code == 0 { "PASS" } else { "FAIL" };
     println!(
         "[{}] check={} exit={} tree={} evidence={} ({}ms)",
@@ -569,7 +641,6 @@ fn cmd_hook(args: &[String]) -> Result<u8, String> {
 
 fn cmd_receipt(args: &[String]) -> Result<u8, String> {
     let root = parse_root(args);
-    let ledger = Ledger::open(&root).map_err(|e| e.to_string())?;
 
     if let Some(v_pos) = args.iter().position(|a| a == "--verify") {
         let text = if let Some(path_arg) = args.get(v_pos + 1).filter(|s| !s.starts_with('-')) {
@@ -579,8 +650,18 @@ fn cmd_receipt(args: &[String]) -> Result<u8, String> {
             io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
             s
         };
-        let verified =
-            verify_receipt(&text, Some(ledger.hmac_key())).map_err(|e| e.to_string())?;
+        // With an allowed-signers file the reader need not own the repository or its HMAC key.
+        let verified = match args.iter().position(|a| a == "--allowed-signers") {
+            Some(i) => {
+                let signers = args.get(i + 1).ok_or("--allowed-signers expects a file")?;
+                verify_receipt_with_signers(&text, None, Some(Path::new(signers)))
+            }
+            None => {
+                let ledger = Ledger::open(&root).map_err(|e| e.to_string())?;
+                verify_receipt_with_signers(&text, Some(ledger.hmac_key()), None)
+            }
+        }
+        .map_err(|e| e.to_string())?;
         println!(
             "RECEIPT VERIFIED: digest={} hmac={} ed25519={}",
             verified.payload_digest, verified.hmac_verified, verified.ed25519_verified
@@ -588,6 +669,7 @@ fn cmd_receipt(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
 
+    let ledger = Ledger::open(&root).map_err(|e| e.to_string())?;
     let markdown = args.iter().any(|a| a == "--markdown");
     let use_ed25519 = args.iter().any(|a| a == "--ed25519");
     let commit_sha = args
@@ -596,71 +678,14 @@ fn cmd_receipt(args: &[String]) -> Result<u8, String> {
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "HEAD".to_string());
 
-    let snap = freeze_workspace(&ledger.workspace_root, &[]).map_err(|e| e.to_string())?;
-    let gate_ctrl = LedgerGate::new(&ledger);
-    let state_opt = gate_ctrl.load_state().map_err(|e| e.to_string())?;
-    let (task_id, base_digest, round, owner, req_checks) = match state_opt {
-        Some(st) => (
-            st.handoff.task_id,
-            st.base_digest,
-            st.round,
-            st.handoff.owner,
-            st.handoff.required_checks,
-        ),
-        None => (
-            "ad-hoc".to_string(),
-            snap.digest.clone(),
-            1,
-            "local-owner".to_string(),
-            Vec::new(),
-        ),
-    };
-
-    let report = if req_checks.is_empty() {
-        None
-    } else {
-        Some(
-            rollup_from_ledger(&ledger, &req_checks, &snap.digest).map_err(|e| e.to_string())?,
-        )
-    };
-    let checks: Vec<ReceiptCheckEntry> = report
-        .as_ref()
-        .map(|r| {
-            r.results
-                .iter()
-                .map(|g| ReceiptCheckEntry {
-                    check_id: g.check_id.clone(),
-                    status: g.status.as_str().to_string(),
-                    duration_ms: 0,
-                    output_sha256: snap.digest.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let input = receipt_from_ledger(&ledger, &commit_sha)?;
     let ed_dir = if use_ed25519 {
         Some(ledger.state_dir.as_path())
     } else {
         None
     };
     let issued = issue_receipt(
-        &ReceiptInput {
-            task_id,
-            commit_sha,
-            base_digest,
-            tree_digest: snap.digest,
-            overall_evidence: report
-                .map(|r| r.overall.as_str().to_string())
-                .unwrap_or_else(|| "green".to_string()),
-            gate_decision: "apply".to_string(),
-            round,
-            author: owner,
-            author_family: "anthropic".to_string(),
-            reviewer: "cross-family-reviewer".to_string(),
-            reviewer_family: "google".to_string(),
-            checks,
-            ledger_head: ledger.head_hash().map_err(|e| e.to_string())?,
-        },
+        &input,
         ledger.hmac_key(),
         ed_dir,
     )

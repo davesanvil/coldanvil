@@ -3,6 +3,29 @@
 All notable changes to `coldanvil` are documented in this file.
 This project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Security
+- `receipt` is built only from a recorded `apply` decision for the current tree, with the recorded author, reviewer, families, and check output digests. It no longer issues a receipt without a handoff.
+- Snapshots refuse file names that are not in canonical form instead of rewriting them, always cover tracked files and every `.gitignore`, and follow git's own ignore rules for untracked ones.
+- A handoff cannot be replaced while active. `handoff clear` ends one from an interactive terminal and records the reason.
+- Required checks are bound to their `coldanvil.toml` commands when the handoff is locked.
+- The gate refuses model families it does not recognise.
+- `PostToolUse` no longer records check results. Only `witness`, which runs the check itself, does.
+- `Stop` stays blocked at the round cap until a human clears the handoff.
+- A missing state file or a shortened ledger blocks both gates. Ledger appends take a lock.
+- The pre-tool hook recognises more path arguments and command spellings, follows symlinks, and denies supervisor commands (`handoff`, `gate`, unconfigured `witness`).
+- Ed25519 verification requires `--allowed-signers`. `--ed25519` fails if signing fails.
+- Key files are created without following links; signature checks use a private temporary directory.
+- The leak scanner recognises prefixed names such as `DB_PASSWORD`, more symbols in values, and GitLab, newer GitHub and Slack, and JWT formats.
+
+### Changed
+- **Upgrading:** a ledger written by 0.2.x has no recorded head and will not verify. Run `coldanvil handoff clear --reason upgrade` in a terminal to archive it and start a new one. The same applies if you delete a checkout and re-create it at the same path. Snapshot digests may differ where ignore rules were previously misread.
+- `handoff init` fails if a required check has no command in `coldanvil.toml`.
+- `init` no longer installs a `PostToolUse` hook, and covers `NotebookEdit`.
+- Files are hashed in chunks rather than read whole.
+- Release builds check that the tag matches the crate version and publish build provenance attestations.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

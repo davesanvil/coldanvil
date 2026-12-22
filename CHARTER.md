@@ -34,7 +34,7 @@ A handoff requires five checks: `unit`, `typecheck`, `lint`, `migration-dry-run`
 ### Lie 3 · A timeout is treated like a clean miss
 An agent calls an external API, triggers a service hot-reload with a `5 s` cutoff while an index sync is still running, or mutates a remote record. The socket times out. The agent treats `TimeoutError` as *"nothing happened,"* retries with confidence, and applies the change twice. When you ask it to undo the mess, it writes back something *close* to the original—or overwrites a neighboring key another process updated two minutes ago.
 
-You don't fix any of these by writing a sterner system prompt. You fix them by moving acceptance out of prose and into a small binary the agent can't edit.
+You don't fix any of these by writing a sterner system prompt. You fix them by moving acceptance out of prose and into a small binary that checks for itself.
 
 ---
 
@@ -46,23 +46,23 @@ In a real shop, you don't ask hot steel whether it's in spec. You put it on a co
 - **Prompt wish:** *"Review the latest changes on this branch."*
 - **Cold iron:** Hash the exact workspace tree (`O_NOFOLLOW`, UTF-8 byte-ordered paths, file modes, symlink targets, and byte lengths) into a single content-addressed Merkle digest (`sha256:...`).
 
-Checks and reviews bind to that digest, never to a branch name or PR number. Touch one byte—even a comment—and the digest changes, automatically voiding every earlier test pass and approval.
+Checks and reviews bind to that digest, never to a branch name or PR number. Change one byte of a covered file—even a comment—and the digest changes, voiding every earlier test pass and approval. Covered means tracked, or untracked and not ignored.
 
 ### II · Scope the strike before the hammer falls
 - **Prompt wish:** *"Only edit files related to the auth module."*
 - **Cold iron:** Record `write_scope` globs (`src/auth/**`, `tests/auth/**`) before the first edit, then diff the base tree digest against the candidate tree digest—deletions included.
 
-If an agent fixes a failing test by loosening `.github/workflows/ci.yml` or deleting an inconvenient assertion outside `write_scope`, `PreToolUse` and `gate` block on path diff alone, even if every check reports green.
+If an agent fixes a failing test by loosening `.github/workflows/ci.yml` or deleting an inconvenient assertion outside `write_scope`, `Stop` and `gate` block on path diff alone, even if every check reports green. `PreToolUse` catches it earlier when the tool names the path.
 
 ### III · No family stamps its own iron—and three rounds is the ceiling
 - **Prompt wish:** *"Spawn a reviewer agent and iterate until approved."*
-- **Cold iron:** Normalize identities and enforce `author_family != reviewer_family` (`anthropic` ↔ `google` ↔ `openai` ↔ `xai`), including every contributor in the chain. Keep the same reviewer sticky across fix rounds so an orchestrator can't shop for an easier judge, and hard-cap the loop at **`MAX_ROUNDS = 3` → `ESCALATE_TO_HUMAN`**.
+- **Cold iron:** Normalize identities and enforce `author_family != reviewer_family` (`anthropic` ↔ `google` ↔ `openai` ↔ `xai`), including every contributor in the chain. Keep the same reviewer sticky across fix rounds so an orchestrator can't shop for an easier judge, and cap the loop at **three rounds → `ESCALATE_TO_HUMAN`**, where it stays blocked until a human clears it.
 
-Cross-family review doesn't prove two models are right; it cuts correlated blind spots. And a persisted `round` counter solves both halves of the `Stop`-hook trap: the agent can't escape on turn two, and it can't burn `40` turns arguing with a reviewer at 3 AM. After three swings without a clean pass, wake a human. `insufficient_evidence` is a first-class verdict so a reviewer with nothing to run says so instead of guessing.
+Cross-family review doesn't prove two models are right; it cuts correlated blind spots. And a persisted `round` counter solves both halves of the `Stop`-hook trap: turn two is not an exit, and round three is a stop sign rather than a pass. After three swings without a clean pass, wake a human. `insufficient_evidence` is a first-class verdict so a reviewer with nothing to run says so instead of guessing.
 
 ### IV · Silence is `NOT_RUN`, never `PASS`
 - **Prompt wish:** *"Run the test suite and summarize the results before finishing."*
-- **Cold iron:** Witness check executions out-of-band (`PostToolUse` or `<cli> witness <id> -- <cmd>`), hash raw stdout/stderr into an append-only ledger outside the agent's write scope, and recompute completion from scratch:
+- **Cold iron:** Run each check through `<cli> witness <id>`, with its command fixed when the handoff is locked, hash raw stdout/stderr into a hash-chained ledger outside the working tree, and recompute completion from scratch:
 
 | What happened on the current `tree_digest` | Mechanical grade | Gate outcome |
 |---|---|---|
@@ -107,8 +107,8 @@ The assistant's opinion of a render is not a caliper reading.
 ### VII · Ponytail wins at 2 AM
 **Ponytail** is the house style across everything I build: *simple, complete, one source of truth, and nothing extra that can break at 2 AM.*
 
-- **One binary before five services.** `PreToolUse` and `PostToolUse` fire hundreds of times an hour. If your guardrail needs a background Docker daemon, a Python virtualenv, or a cloud round-trip, you will turn it off by Thursday. A static `<5 ms` binary with SQLite WAL / append-only `.git/<tool>/` state stays on.
-- **Unforgeable receipts, not decorative footers.** Every PR badge or handoff receipt should carry a signature (`Ed25519` / SSH signing key) over `(commit_sha, tree_digest, check_matrix_hash, reviewer_family)`—scrubbed by a leak scanner first so internal paths, emails, and tokens never ride into public git history.
+- **One binary before five services.** `PreToolUse` fires hundreds of times an hour. If your guardrail needs a background Docker daemon, a Python virtualenv, or a cloud round-trip, you will turn it off by Thursday. A small static binary with append-only `.git/<tool>/` state stays on.
+- **Checkable receipts, not decorative footers.** Every PR badge or handoff receipt should carry a signature (`Ed25519` / SSH signing key) over the tree digest, the check results and the review decision, and be verified against a signer list the reader already trusts—scrubbed by a leak scanner first so internal paths, emails, and tokens never ride into public git history.
 - **Keep a manual wrench beside the lock.** Every strict gate will eventually refuse a legitimate emergency change because live state drifted or a flaky check tripped twice. Document the one-line human override, log when it's used, and never let the tool pretend an override was a clean pass.
 
 ---
@@ -131,6 +131,7 @@ Reading rules is boring; watching an agent get caught red-handed is better.
 
 ## What this charter will *not* save you from
 
+- **An agent that sets out to cheat.** Anything running as your user can forge the ledger and its receipts. This is a guardrail for honest mistakes and lazy shortcuts, not a sandbox. The [threat model](README.md#threat-model) says exactly where it ends.
 - **Building the wrong thing cleanly.** A review gate and `100%` witnessed checks only prove that the checks you named ran on the bytes you froze. If your tests miss a production quota or a bad product call, bad code ships with a spotless receipt.
 - **Correlated blind spots across all models.** Requiring `anthropic` to be reviewed by `google` or `openai` catches a surprising share of single-family hallucinations, not subtle domain bugs neither model understands.
 - **Ceremony on throwaway prototypes.** Tier-0 scratch work doesn't need cross-family review or preimage journals. Match the lock to the blast radius: loose in `/tmp`, strict on `main` and live hosts.
