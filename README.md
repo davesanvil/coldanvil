@@ -1,123 +1,77 @@
-# coldanvil
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <img src="assets/banner-light.svg" width="100%" alt="coldanvil. Hot prompts bend; cold iron doesn't.">
+</picture>
 
-![coldanvil live demo](assets/coldanvil-demo.svg)
+[![CI](../../actions/workflows/ci.yml/badge.svg?branch=main)](../../actions/workflows/ci.yml)
 
-**Hot prompts bend; cold iron doesn't.**
+AI coding agents say "all tests pass" when a check never ran, or ran before the last edit. `coldanvil` hooks
+into the agent, helps record what ran against which files, and can send the agent back when the two don't match.
 
-`coldanvil` is a zero-dependency, `#![forbid(unsafe_code)]` Rust CLI, library, and polyglot SDK (`Rust`, `Node.js`, `Python`, `GitHub Actions`) that puts mechanical execution interlocks around AI coding agents across **Claude Code**, **Google Antigravity (`agy`)**, **OpenAI Codex CLI**, and **OpenClaw**:
+One Rust binary with no dependencies and no `unsafe`. It has hooks for Claude Code, Google Antigravity (`agy`) and OpenAI Codex CLI.
 
-1. **Frozen Merkle artifact gates** ([`src/freeze.rs`](src/freeze.rs), [`src/gate.rs`](src/gate.rs), [`src/ledger.rs`](src/ledger.rs)) — `O_NOFOLLOW` SHA-256 workspace snapshots, strict `write_scope` path containment, normalized cross-model-family review (`anthropic` ≠ `google` ≠ `openai` ≠ `xai`), sticky re-reviewers, and a stateful `MAX_ROUNDS = 3` human escalation cap stored in an out-of-band HMAC-chained ledger.
-2. **First-hand check witnessing** ([`src/witness.rs`](src/witness.rs)) — Executes required checks (`coldanvil witness unit -- pytest -q`), binds `exit_code` and output SHA-256 blobs to the exact workspace `tree_digest`, catches impure tests that mutate tracked files mid-run, blocks post-test "cleanup" edits (`StaleDigest`), and flags fail-then-pass flake laundering (`FlakeDetected`).
-3. **Reconcile-first CAS rollback** ([`src/tx.rs`](src/tx.rs)) — Durable atomic write-ahead journal with per-key compare-and-swap provenance (`target.landed(op_id)`). Write timeouts flip to `Unknown` (forbidding blind retries until `reconcile()` inspects live state), and racing peer conflicts on untouched keys never block `Partial` rollback of keys `coldanvil` actually wrote.
-4. **Pre-publish hygiene & signed receipts** ([`src/hygiene.rs`](src/hygiene.rs), [`src/receipt.rs`](src/receipt.rs)) — Null-byte-resilient leak scanner (catching JSON `"api_key"` secrets, private keys, home paths, and unauthorized hosts while exempting `dependabot[bot]` trailers) paired with dual `HMAC-SHA256` + OpenSSH `Ed25519` (`SSHSIG`) PR proof receipts (`-----BEGIN COLDANVIL RECEIPT-----`).
+## See it work
 
-Read the full design rationale in [`CHARTER.md`](CHARTER.md), release notes in [`CHANGELOG.md`](CHANGELOG.md), contributor rules in [`CONTRIBUTING.md`](CONTRIBUTING.md), and vulnerability reporting scope in [`SECURITY.md`](SECURITY.md).
+`coldanvil demo` runs three scripted failures and one clean change in a temporary folder:
 
----
+![Terminal output of coldanvil demo: three traps caught, then a clean change accepted](assets/coldanvil-demo.svg)
 
-## Install & Run Everywhere
+## Quick start
 
-### Rust (Source — `0` external crates, `~1.5s` release build)
+Download a binary from the [latest release](../../releases/latest), or build it from a clone:
 
-```bash
+```sh
 cargo build --release
 ./target/release/coldanvil demo
-./target/release/coldanvil bench --iters 2000
-./target/release/coldanvil init --root /path/to/repo
 ```
 
-### Node.js (zero-dep Node 22+ ESM SDK — [`npm/coldanvil/`](npm/coldanvil/))
+Put the binary on your `PATH`, then add it to a repository:
 
-*(Wraps the compiled native `coldanvil` binary via `COLDANVIL_BIN`, repo `target/release/`, or `PATH`.)*
-
-```bash
-node npm/coldanvil/bin/coldanvil.js demo
+```sh
+coldanvil init                      # writes coldanvil.toml and the hook files
+coldanvil handoff init --task fix-404 --owner me --scope 'src/**,tests/**' --require unit
+coldanvil witness unit -- pytest -q # runs the check and ties the result to the current files
+coldanvil status                    # what passed, what is stale, what never ran
 ```
 
-```js
-import coldanvil from "coldanvil";
+## What it catches
 
-const snap = coldanvil.freeze(".");
-const scan = coldanvil.hygiene(".");
-const perf = coldanvil.bench({ iters: 500 });
-console.log({ digest: snap.digest, clean: scan.clean, meanUs: perf.meanUs });
-```
-
-### Python (zero-dep `mypy --strict` SDK — [`sdk/python/`](sdk/python/))
-
-*(Wraps the compiled native `coldanvil` binary via `COLDANVIL_BIN`, repo `target/release/`, or `PATH`.)*
-
-```bash
-PYTHONPATH=sdk/python python3 -m coldanvil demo
-```
-
-```python
-import coldanvil
-
-snap = coldanvil.freeze(".")
-scan = coldanvil.hygiene(".")
-perf = coldanvil.bench(iters=500)
-print(snap.digest, scan.clean, perf.mean_us)
-```
-
-### GitHub Actions ([`action.yml`](action.yml))
-
-```yaml
-- name: Run coldanvil pre-publish hygiene
-  uses: davesanvil/coldanvil@<release-commit-sha>
-  with:
-    args: hygiene .
-```
-
----
-
-## Core Commands
-
-| Command | Purpose |
+| The shortcut | What happens |
 |---|---|
-| `coldanvil freeze [--root DIR]` | Compute deterministic `O_NOFOLLOW` SHA-256 Merkle tree digest (`mode` + `symlink` + `UTF-8` path + bytes). |
-| `coldanvil init [--root DIR]` | Generate `coldanvil.toml` and harness lifecycle hook configs (`.claude/`, `.agents/`, `.codex/`). |
-| `coldanvil witness <id> -- <cmd...>` | Run a check first-hand, store output blob, and bind result to the live `tree_digest`. |
-| `coldanvil hygiene [ROOT]` | Scan tracked files and `HEAD` commit metadata for secrets, IPs, home paths, and banned trailers. |
-| `coldanvil hook <claude\|agy\|codex> <event>` | Evaluate `SessionStart`, `PreToolUse`, `PostToolUse`, or `Stop` hook payloads in `<5ms`. |
-| `coldanvil demo` | Run 3 live local filesystem/CAS agent failure traps plus a clean signed-receipt pass. |
-| `coldanvil bench [--iters N]` | Measure end-to-end Merkle `freeze` + `write_scope` + `gate` + JSON hook latency. |
+| Editing after the tests ran | The pass goes stale and the check has to run again |
+| Leaving a check out of the summary | It shows as `not_run`, which is not a pass |
+| Rerunning a failed test until it passes | It is marked as flaky, not green |
+| Editing outside the agreed files | The edit is blocked, or flagged when the agent tries to finish |
+| Retrying a write that timed out | It has to look at the live state first |
 
----
+## Commands
 
-## Drop-In Harness Hooks
+| Command | What it does |
+|---|---|
+| `freeze` | Prints one digest of the folder: every file it doesn't ignore, with its mode and path |
+| `witness <id> -- <cmd>` | Runs a check and stores its result against that digest |
+| `gate` | Decides whether a reviewed change can go in |
+| `tx` | Applies, reconciles and rolls back a change in a local test store, a stand-in for an outside system |
+| `hygiene` | Scans tracked files and the commit history for secrets, addresses and home paths |
+| `status` | Shows what was touched and what has been checked |
+| `demo`, `bench` | Shows the traps; measures the speed on your machine |
 
-Running `coldanvil init` writes ready-to-use lifecycle hooks, or this repository can be loaded directly as a plugin via [`.antigravity-plugin/plugin.json`](.antigravity-plugin/plugin.json), [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json), [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json), and [`hooks.json`](hooks.json).
+## Limits
 
-### Claude Code (`.claude/settings.json`)
+> [!IMPORTANT]
+> `coldanvil` is a guardrail for agents that cooperate, not a sandbox. An agent with a shell runs as you and can
+> work around it. Keep branch protection, CI and a human review.
 
-```json
-{
-  "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "command": "coldanvil hook claude session-start" }] }],
-    "PreToolUse": [{
-      "matcher": "Bash|Edit|Write|MultiEdit|mcp__.*",
-      "hooks": [{ "type": "command", "command": "coldanvil hook claude pre-tool", "timeout": 5 }]
-    }],
-    "PostToolUse": [{
-      "matcher": "Bash|Edit|Write|MultiEdit|mcp__.*",
-      "hooks": [{ "type": "command", "command": "coldanvil hook claude post-tool", "timeout": 10 }]
-    }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "coldanvil hook claude stop", "timeout": 15 }] }]
-  }
-}
-```
+- The gate takes reviewer names and model families as they are given to it.
+- `hygiene` is a second look for leaks. Use it beside a dedicated secret scanner.
 
-### Google Antigravity (`.agents/hooks.json`)
+## Read more
 
-See [`hooks.json`](hooks.json) for the complete `SessionStart`, `PreToolUse`, `PostToolUse`, and `Stop` configuration.
-
-### OpenAI Codex CLI (`.codex/config.toml`)
-
-Parses multi-file `apply_patch` payloads to enforce `write_scope` before hunks land on disk, records `PostToolUse` check runs, and blocks `Stop` when required checks are `not_run`, `stale_digest`, or `flake_detected`.
-
----
+- [The Cold Anvil Charter](CHARTER.md): why it exists, and the seven rules behind it
+- [Hooks](docs/hooks.md) for Claude Code, Antigravity and Codex
+- [Node, Python and GitHub Actions](docs/sdk.md)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Report a security problem](SECURITY.md)
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+[MIT](LICENSE)
