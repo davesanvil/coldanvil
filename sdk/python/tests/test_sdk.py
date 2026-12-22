@@ -22,7 +22,7 @@ class ColdanvilSdkTest(unittest.TestCase):
     def test_resolve_binary_and_version(self) -> None:
         bin_path = coldanvil.resolve_binary()
         self.assertTrue(bin_path.is_file())
-        self.assertRegex(coldanvil.version(), r"^coldanvil\s+0\.2\.0$")
+        self.assertRegex(coldanvil.version(), r"^coldanvil\s+0\.3\.0$")
 
     def test_freeze_deterministic_scope_and_mutation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="coldanvil-py-freeze-") as tmp:
@@ -102,7 +102,7 @@ class ColdanvilSdkTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0)
-        self.assertIsNotNone(re.match(r"^coldanvil\s+0\.2\.0$", proc.stdout.strip()))
+        self.assertIsNotNone(re.match(r"^coldanvil\s+0\.3\.0$", proc.stdout.strip()))
 
 
 if __name__ == "__main__":

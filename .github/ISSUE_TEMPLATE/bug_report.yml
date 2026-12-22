@@ -43,6 +43,6 @@ body:
     attributes:
       label: Version & OS
       description: Output of `coldanvil --version` plus OS and architecture.
-      placeholder: "coldanvil 0.2.0 / Linux x86_64"
+      placeholder: "coldanvil 0.3.0 / Linux x86_64"
     validations:
       required: true

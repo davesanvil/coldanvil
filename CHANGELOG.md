@@ -5,6 +5,8 @@ This project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Security
 - `receipt` is built only from a recorded `apply` decision for the current tree, with the recorded author, reviewer, families, and check output digests. It no longer issues a receipt without a handoff.
 - Snapshots refuse file names that are not in canonical form instead of rewriting them, always cover tracked files and every `.gitignore`, and follow git's own ignore rules for untracked ones.
@@ -24,7 +26,7 @@ This project follows Semantic Versioning.
 - `handoff init` fails if a required check has no command in `coldanvil.toml`.
 - `init` no longer installs a `PostToolUse` hook, and covers `NotebookEdit`.
 - Files are hashed in chunks rather than read whole.
-- Release builds check that the tag matches the crate version and publish build provenance attestations.
+- Release builds check that the tag matches the crate version, publish build provenance attestations, and stop at a draft release so the files can be checked before publishing.
 
 ## [0.2.0] - 2026-12-05
 
