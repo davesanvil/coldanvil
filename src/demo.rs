@@ -14,7 +14,9 @@ use crate::gate::{Contributor, Decision, Handoff, LedgerGate, Review, Verdict};
 use crate::hook::{handle_hook, Harness, HookEvent};
 use crate::hygiene::scan_bytes;
 use crate::ledger::{now_epoch_ms, Ledger};
-use crate::receipt::{issue_receipt, verify_receipt, ReceiptCheckEntry, ReceiptInput};
+use crate::receipt::{
+    issue_receipt, verify_receipt_with_signers, ReceiptCheckEntry, ReceiptInput,
+};
 use crate::tx::{Change, Executor, Item, KvTarget, State, TargetStore};
 use crate::witness::{rollup_from_ledger, witness_command, Overall, Status};
 
@@ -458,8 +460,16 @@ fn execute_traps(
     )
     .map_err(|e| e.to_string())?;
 
-    let verified =
-        verify_receipt(&receipt.armor_block, Some(ledger.hmac_key())).map_err(|e| e.to_string())?;
+    let signers = key_dir.join("allowed_signers");
+    let pubkey = receipt.ed25519_pubkey.as_deref().unwrap_or("");
+    fs::write(&signers, format!("demo@example.com {}\n", pubkey)).map_err(|e| e.to_string())?;
+    let verified = verify_receipt_with_signers(
+        &receipt.armor_block,
+        Some(ledger.hmac_key()),
+        Some(&signers),
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(ledger.head_file());
     let _ = fs::remove_file(&ledger.key_path);
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 

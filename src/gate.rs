@@ -9,13 +9,14 @@
 //!    from attested ledger witnesses rather than caller-fabricated structs.
 //! 6. Pairs with `freeze.rs` `O_NOFOLLOW` UTF-8 Merkle snapshots.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::crypto::is_valid_sha256_digest;
 use crate::freeze::{diff_snapshots, find_out_of_scope_paths, freeze_workspace};
 use crate::json::Json;
 use crate::ledger::{Ledger, LedgerError};
+use crate::witness::{load_check_commands, record_matches_binding};
 
 pub const MAX_ROUNDS: u32 = 3;
 
@@ -308,6 +309,17 @@ pub fn normalize_family(raw: &str) -> String {
     lower
 }
 
+const KNOWN_FAMILIES: &[&str] = &[
+    "anthropic", "google", "openai", "xai", "meta", "deepseek", "mistral",
+];
+
+/// Whether `raw` resolves to a model family the independence check can reason about. Two labels
+/// it does not know (say `opus` and `claude-opus-4`) could be the same family, so the gate
+/// refuses them.
+pub fn is_known_family(raw: &str) -> bool {
+    KNOWN_FAMILIES.contains(&normalize_family(raw).as_str())
+}
+
 pub fn validate_handoff(h: &Handoff) -> Vec<String> {
     let mut errors = Vec::new();
     if is_blank(&h.task_id) {
@@ -420,6 +432,25 @@ fn identity_and_scope_problems(input: &GateInput) -> Vec<String> {
         .any(|c| normalize_identity(&c.name) == reviewer_norm);
     if !reviewer_norm.is_empty() && (reviewer_norm == owner_norm || is_contributor) {
         reasons.push("reviewer helped build the candidate".to_string());
+    }
+
+    for (who, raw) in [
+        ("author".to_string(), input.candidate.author_family.as_str()),
+        ("reviewer".to_string(), input.review.reviewer_family.as_str()),
+    ]
+    .into_iter()
+    .chain(input.handoff.contributors.iter().filter_map(|c| {
+        let family = c.family.as_deref()?;
+        Some((format!("contributor {}", c.name.trim()), family))
+    })) {
+        if !is_blank(raw) && !is_known_family(raw) {
+            reasons.push(format!(
+                "unknown {} model family '{}' (known: {})",
+                who,
+                raw.trim(),
+                KNOWN_FAMILIES.join(", ")
+            ));
+        }
     }
 
     let author_fam = normalize_family(&input.candidate.author_family);
@@ -590,6 +621,10 @@ pub struct PersistedTaskState {
     pub sticky_reviewer: Option<String>,
     pub escalated: bool,
     pub max_rounds: u32,
+    /// `check_id` -> command, copied from `<brand>.toml` when the handoff was locked.
+    pub check_commands: BTreeMap<String, String>,
+    /// Tree digest of the latest gate decision, if that decision was `apply`.
+    pub applied_digest: Option<String>,
 }
 
 impl Handoff {
@@ -804,6 +839,21 @@ impl PersistedTaskState {
             ),
             ("escalated", Json::Bool(self.escalated)),
             ("max_rounds", Json::Int(self.max_rounds as i64)),
+            (
+                "check_commands",
+                Json::object(
+                    self.check_commands
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Json::Str(v.clone()))),
+                ),
+            ),
+            (
+                "applied_digest",
+                match &self.applied_digest {
+                    Some(d) => Json::Str(d.clone()),
+                    None => Json::Null,
+                },
+            ),
         ])
     }
 
@@ -834,6 +884,17 @@ impl PersistedTaskState {
             .get("max_rounds")
             .and_then(|x| x.as_u64())
             .unwrap_or(MAX_ROUNDS as u64) as u32;
+        let mut check_commands = BTreeMap::new();
+        if let Some(map) = v.get("check_commands").and_then(|x| x.as_object()) {
+            for (id, run) in map {
+                let run = run.as_str().ok_or("non-string in check_commands")?;
+                check_commands.insert(id.clone(), run.to_string());
+            }
+        }
+        let applied_digest = v
+            .get("applied_digest")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
         Ok(Self {
             handoff,
             base_digest,
@@ -842,6 +903,8 @@ impl PersistedTaskState {
             sticky_reviewer,
             escalated,
             max_rounds,
+            check_commands,
+            applied_digest,
         })
     }
 }
@@ -857,6 +920,25 @@ impl<'a> LedgerGate<'a> {
         Self { ledger }
     }
 
+    /// Ends the active handoff and records why. The CLI only reaches this from an interactive
+    /// terminal; the pre-tool hook denies it to agents.
+    pub fn clear_handoff(&self, reason: &str) -> Result<(), LedgerError> {
+        let task_id = self
+            .ledger
+            .read_signed_state()?
+            .and_then(|s| PersistedTaskState::from_json(&s).ok())
+            .map(|s| s.handoff.task_id)
+            .unwrap_or_default();
+        self.ledger.append(
+            "handoff_cleared",
+            Json::object([
+                ("task_id", Json::Str(task_id)),
+                ("reason", Json::Str(reason.to_string())),
+            ]),
+        )?;
+        self.ledger.remove_signed_state()
+    }
+
     /// Locks a new `Handoff` against the current live `O_NOFOLLOW` workspace snapshot (`base_digest`).
     pub fn lock_handoff(&self, handoff: Handoff, max_rounds: u32) -> Result<PersistedTaskState, LedgerError> {
         let errs = validate_handoff(&handoff);
@@ -868,7 +950,20 @@ impl<'a> LedgerGate<'a> {
         }
         let base_snap =
             freeze_workspace(&self.ledger.workspace_root, &[]).map_err(LedgerError::Freeze)?;
+        // An open handoff keeps its scope, checks and round count until the gate applies it to
+        // this exact tree or a human clears it.
+        if let Some(active) = self.load_state()? {
+            if active.applied_digest.as_deref() != Some(base_snap.digest.as_str()) {
+                return Err(LedgerError::Io(format!(
+                    "handoff '{}' is still active; a human must clear it first",
+                    active.handoff.task_id
+                )));
+            }
+        }
         self.ledger.save_snapshot(&base_snap)?;
+        let mut check_commands =
+            load_check_commands(&self.ledger.workspace_root).map_err(LedgerError::Io)?;
+        check_commands.retain(|id, _| handoff.required_checks.iter().any(|r| r.trim() == id));
 
         let state = PersistedTaskState {
             handoff: handoff.clone(),
@@ -878,6 +973,8 @@ impl<'a> LedgerGate<'a> {
             sticky_reviewer: None,
             escalated: false,
             max_rounds: max_rounds.max(1),
+            check_commands,
+            applied_digest: None,
         };
         self.ledger.write_signed_state(&state.to_json())?;
         self.ledger.append(
@@ -894,7 +991,21 @@ impl<'a> LedgerGate<'a> {
 
     pub fn load_state(&self) -> Result<Option<PersistedTaskState>, LedgerError> {
         let Some(json) = self.ledger.read_signed_state()? else {
-            return Ok(None);
+            // Deleting state.json must not look the same as never having locked a handoff.
+            let records = self.ledger.read_verified()?;
+            let last = records.iter().rev().find(|r| {
+                matches!(
+                    r.kind.as_str(),
+                    "handoff_locked" | "handoff_cleared" | "ledger_reset"
+                )
+            });
+            return match last {
+                Some(r) if r.kind == "handoff_locked" => Err(LedgerError::IntegrityFailure {
+                    seq: r.seq,
+                    reason: "a handoff is locked but state.json is missing".to_string(),
+                }),
+                _ => Ok(None),
+            };
         };
         let parsed = PersistedTaskState::from_json(&json).map_err(LedgerError::Json)?;
         Ok(Some(parsed))
@@ -932,7 +1043,7 @@ impl<'a> LedgerGate<'a> {
         let records = self.ledger.read_verified()?;
         let mut attested_checks = Vec::new();
         for rec in &records {
-            if rec.kind == "check_witnessed" {
+            if rec.kind == "check_witnessed" && record_matches_binding(rec, &state.check_commands) {
                 if let (Some(cid), Some(tree_dig), Some(exit_code), Some(blob_dig)) = (
                     rec.payload.get("check_id").and_then(|v| v.as_str()),
                     rec.payload.get("tree_digest").and_then(|v| v.as_str()),
@@ -973,6 +1084,10 @@ impl<'a> LedgerGate<'a> {
         let decision =
             gate(&input, state.max_rounds).map_err(|e| LedgerError::Io(e.to_string()))?;
 
+        state.applied_digest = match &decision {
+            Decision::Apply { digest } => Some(digest.clone()),
+            _ => None,
+        };
         match &decision {
             Decision::Apply { .. } => {
                 if state.sticky_reviewer.is_none() {
@@ -1007,6 +1122,8 @@ impl<'a> LedgerGate<'a> {
                     Json::Array(touched_paths.into_iter().map(Json::Str).collect()),
                 ),
                 ("round", Json::Int(input.round as i64)),
+                ("author", Json::Str(normalize_identity(author))),
+                ("author_family", Json::Str(normalize_family(author_family))),
                 ("reviewer", Json::Str(normalize_identity(&review.reviewer))),
                 (
                     "reviewer_family",

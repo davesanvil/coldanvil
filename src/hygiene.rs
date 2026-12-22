@@ -449,13 +449,25 @@ fn scan_tokens(line: &str, loc: &str, out: &mut Vec<Finding>) {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
+        // `_` may come before a token, as in `TOKEN_ghp_...`.
+        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if at_word_start {
             let mut matched = false;
-            for prefix in [b"ghp_".as_slice(), b"gho_", b"ghs_", b"github_pat_"] {
+            for prefix in [
+                b"ghp_".as_slice(),
+                b"gho_",
+                b"ghs_",
+                b"ghu_",
+                b"ghr_",
+                b"github_pat_",
+                b"glpat-",
+            ] {
                 if bytes[i..].starts_with(prefix) {
+                    let dash_ok = prefix.ends_with(b"-");
                     let mut end = i + prefix.len();
-                    while end < bytes.len() && is_word_byte(bytes[end]) {
+                    while end < bytes.len()
+                        && (is_word_byte(bytes[end]) || (dash_ok && bytes[end] == b'-'))
+                    {
                         end += 1;
                     }
                     if end - (i + prefix.len()) >= 20 {
@@ -473,6 +485,15 @@ fn scan_tokens(line: &str, loc: &str, out: &mut Vec<Finding>) {
                 }
             }
             if matched {
+                continue;
+            }
+            if let Some(end) = jwt_end(bytes, i) {
+                out.push(Finding {
+                    where_loc: loc.to_string(),
+                    kind: "token".to_string(),
+                    text: line[i..end].to_string(),
+                });
+                i = end;
                 continue;
             }
             if bytes[i..].starts_with(b"sk-") {
@@ -494,7 +515,7 @@ fn scan_tokens(line: &str, loc: &str, out: &mut Vec<Finding>) {
             }
             if i + 5 < bytes.len()
                 && bytes[i..].starts_with(b"xox")
-                && matches!(bytes[i + 3], b'a' | b'b' | b'p')
+                && matches!(bytes[i + 3], b'a' | b'b' | b'e' | b'p' | b'r' | b's')
                 && bytes[i + 4] == b'-'
             {
                 let mut end = i + 5;
@@ -537,6 +558,30 @@ fn scan_tokens(line: &str, loc: &str, out: &mut Vec<Finding>) {
     }
 }
 
+/// End offset of a `header.payload.signature` JWT starting at `start` (`eyJ` is base64 of `{"`).
+fn jwt_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes[start..].starts_with(b"eyJ") {
+        return None;
+    }
+    let mut pos = start;
+    for part in 0..3 {
+        if part > 0 {
+            if bytes.get(pos) != Some(&b'.') {
+                return None;
+            }
+            pos += 1;
+        }
+        let part_start = pos;
+        while pos < bytes.len() && (is_word_byte(bytes[pos]) || bytes[pos] == b'-') {
+            pos += 1;
+        }
+        if pos - part_start < 10 {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
 /// Bug D2 fix: catches BOTH `api_key = ...` AND JSON/YAML quoted secret keys.
 fn scan_secrets(line: &str, loc: &str, out: &mut Vec<Finding>) {
     let orig_bytes = line.as_bytes();
@@ -547,6 +592,9 @@ fn scan_secrets(line: &str, loc: &str, out: &mut Vec<Finding>) {
         b"apikey",
         b"access_token",
         b"client_secret",
+        b"secret_access_key",
+        b"secret_key",
+        b"private_key",
         b"auth_token",
         b"token",
         b"secret",
@@ -557,7 +605,8 @@ fn scan_secrets(line: &str, loc: &str, out: &mut Vec<Finding>) {
     let mut pos = 0;
     while pos < lower_bytes.len() {
         let mut matched_kw: Option<&[u8]> = None;
-        let at_word_start = pos == 0 || !is_word_byte(lower_bytes[pos - 1]);
+        // `_` may come before a keyword, as in `DB_PASSWORD` or `aws_secret_access_key`.
+        let at_word_start = pos == 0 || !lower_bytes[pos - 1].is_ascii_alphanumeric();
         if at_word_start {
             for &kw in KEYWORDS {
                 if lower_bytes[pos..].starts_with(kw) {
@@ -586,13 +635,21 @@ fn scan_secrets(line: &str, loc: &str, out: &mut Vec<Finding>) {
             while p < lower_bytes.len() && matches!(lower_bytes[p], b' ' | b'\t') {
                 p += 1;
             }
-            if p < lower_bytes.len() && matches!(lower_bytes[p], b'"' | b'\'') {
+            let quoted = p < lower_bytes.len() && matches!(lower_bytes[p], b'"' | b'\'');
+            if quoted {
                 p += 1;
             }
             let val_start = p;
+            // Unquoted, a leading symbol usually means code or a variable, not a literal.
             while p < lower_bytes.len()
                 && (is_word_byte(lower_bytes[p])
-                    || matches!(lower_bytes[p], b'-' | b'.' | b'/' | b'+'))
+                    || matches!(lower_bytes[p], b'-' | b'.' | b'/' | b'+')
+                    || ((quoted || p > val_start)
+                        && matches!(
+                            lower_bytes[p],
+                            b'&' | b'!' | b'@' | b'#' | b'%' | b'^' | b'*' | b'~' | b'=' | b'?'
+                        ))
+                    || (p > val_start && lower_bytes[p] == b'$'))
             {
                 p += 1;
             }

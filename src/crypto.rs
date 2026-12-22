@@ -350,44 +350,70 @@ pub fn random_bytes_32() -> Result<[u8; 32], std::io::Error> {
     Ok(buf)
 }
 
-/// Loads or creates a `0600` 32-byte HMAC secret key on disk.
-pub fn load_or_create_hmac_key(key_path: &Path) -> Result<[u8; 32], std::io::Error> {
-    if key_path.exists() {
-        let hex_str = fs::read_to_string(key_path)?;
-        let decoded = hex_decode(hex_str.trim())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if decoded.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&decoded);
-            return Ok(key);
-        }
-    }
-    if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let key = random_bytes_32()?;
-    let encoded = hex_encode(&key);
-
+/// Creates `dir` (and parents) so that only the current user can enter it. Leaves an existing
+/// directory's permissions alone.
+pub fn create_private_dir_all(dir: &Path) -> Result<(), std::io::Error> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = key_path.with_extension("tmp");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(encoded.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, key_path)?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    #[cfg(not(unix))]
+    builder.create(dir)
+}
+
+fn open_nofollow(path: &Path, opts: &mut OpenOptions) -> Result<fs::File, std::io::Error> {
+    #[cfg(unix)]
     {
-        fs::write(key_path, encoded.as_bytes())?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::freeze::O_NOFOLLOW_FLAG).mode(0o600);
     }
-    Ok(key)
+    opts.open(path)
+}
+
+fn read_hmac_key(key_path: &Path) -> Result<[u8; 32], std::io::Error> {
+    let mut hex_str = String::new();
+    open_nofollow(key_path, OpenOptions::new().read(true))?.read_to_string(&mut hex_str)?;
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    hex_decode(hex_str.trim())
+        .map_err(invalid)?
+        .try_into()
+        .map_err(|_| invalid("HMAC key is not 32 bytes".to_string()))
+}
+
+/// Loads or creates a `0600` 32-byte HMAC secret key on disk. Never follows a symlink, never
+/// replaces an existing key, and two processes starting together end up with the same key.
+pub fn load_or_create_hmac_key(key_path: &Path) -> Result<[u8; 32], std::io::Error> {
+    match read_hmac_key(key_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => return other,
+    }
+    if let Some(parent) = key_path.parent() {
+        create_private_dir_all(parent)?;
+    }
+    let key = random_bytes_32()?;
+    let suffix = &hex_encode(&random_bytes_32()?)[..16];
+    let tmp = key_path.with_extension(format!("tmp.{}", suffix));
+    let write_new = |path: &Path| {
+        use std::io::Write;
+        let mut f = open_nofollow(path, OpenOptions::new().write(true).create_new(true))?;
+        f.write_all(hex_encode(&key).as_bytes())?;
+        f.sync_all()
+    };
+    write_new(&tmp)?;
+    // `hard_link` fails if the name is taken, where `rename` would replace it. Filesystems
+    // without hard links get a plain exclusive create.
+    let written = fs::hard_link(&tmp, key_path).or_else(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => write_new(key_path),
+    });
+    let _ = fs::remove_file(&tmp);
+    match written {
+        Ok(()) => Ok(key),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_hmac_key(key_path),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

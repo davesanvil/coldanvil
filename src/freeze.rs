@@ -5,18 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
+use std::process::Command;
 
 use crate::brand::TREE_DOMAIN_TAG;
 use crate::crypto::{is_valid_sha256_digest, sha256_prefixed, Sha256};
 use crate::json::Json;
 
 #[cfg(all(unix, target_os = "linux", target_arch = "x86_64"))]
-const O_NOFOLLOW_FLAG: i32 = 0o400000;
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
 #[cfg(all(unix, target_os = "linux", target_arch = "aarch64"))]
-const O_NOFOLLOW_FLAG: i32 = 0o100000;
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100000;
 #[cfg(all(unix, target_os = "macos"))]
-const O_NOFOLLOW_FLAG: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
 #[cfg(all(
     unix,
     not(any(
@@ -25,7 +26,7 @@ const O_NOFOLLOW_FLAG: i32 = 0x0100;
         target_os = "macos"
     ))
 ))]
-const O_NOFOLLOW_FLAG: i32 = 0o400000;
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
@@ -143,6 +144,30 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, FreezeError> {
     Ok(parts.join("/"))
 }
 
+/// Accepts a path that already exists on disk (or in a stored snapshot) only when it is in
+/// canonical form. Rewriting it instead would let two different files share one snapshot key.
+fn require_canonical_rel_path(raw: &str) -> Result<String, FreezeError> {
+    let norm = normalize_rel_path(raw)?;
+    if norm != raw {
+        return Err(FreezeError::InvalidPath(format!(
+            "{:?} is not in canonical form (rename the file)",
+            raw
+        )));
+    }
+    Ok(norm)
+}
+
+fn insert_unique(
+    entries: &mut BTreeMap<String, TreeEntry>,
+    entry: TreeEntry,
+) -> Result<(), FreezeError> {
+    let path = entry.path.clone();
+    if entries.insert(path.clone(), entry).is_some() {
+        return Err(FreezeError::InvalidPath(format!("duplicate path '{}'", path)));
+    }
+    Ok(())
+}
+
 /// Computes the deterministic Merkle digest of a sorted map of `TreeEntry` records.
 ///
 /// Rust's `BTreeMap<String, _>` iterates strictly in UTF-8 byte order (Unicode scalar order),
@@ -200,150 +225,208 @@ where
     Ok(TreeSnapshot { digest, entries })
 }
 
-/// Walks `root` using `symlink_metadata` (`lstat`) + `O_NOFOLLOW` file opens:
-/// - Excludes `.git` at root or nested worktrees.
+/// Snapshots `root` using `symlink_metadata` (`lstat`) + `O_NOFOLLOW` file opens:
+/// - In a git repository, covers every tracked file plus every untracked file that no in-tree
+///   `.gitignore` excludes. A tracked file is always covered, even if an ignore rule matches it.
+///   `.git/info/exclude` and user-level excludes are not honoured, because nothing in the digest
+///   would show that they had changed.
+/// - Anywhere else (or if git cannot list the tree), covers every file and applies no ignore rules.
+/// - Never covers `.git`.
 /// - Records symlinks by hashing their raw link target bytes (`read_link`) WITHOUT following them
 ///   (even if dangling or pointing outside `root`, e.g. `/etc/passwd` or `../../../outside`).
 /// - Opens regular files with `O_NOFOLLOW` so a TOCTOU symlink swap fails closed.
 /// - Optionally filters by `scopes` (empty slice = full workspace).
 pub fn freeze_workspace(root: &Path, scopes: &[String]) -> Result<TreeSnapshot, FreezeError> {
-    let ignores = load_root_gitignore(root);
     let mut entries = BTreeMap::new();
-    walk_dir_nofollow(root, root, scopes, &ignores, &mut entries)?;
+    freeze_dir(root, root, scopes, &mut entries)?;
     let digest = compute_snapshot_digest(&entries);
     Ok(TreeSnapshot { digest, entries })
 }
 
-fn load_root_gitignore(root: &Path) -> Vec<String> {
-    let gi_path = root.join(".gitignore");
-    let Ok(meta) = fs::symlink_metadata(&gi_path) else {
-        return Vec::new();
+/// Covers `dir`: by git's file list if it is a repository (the root, a submodule or a nested
+/// checkout), otherwise by walking it.
+fn freeze_dir(
+    root: &Path,
+    dir: &Path,
+    scopes: &[String],
+    entries: &mut BTreeMap<String, TreeEntry>,
+) -> Result<(), FreezeError> {
+    let Some(paths) = git_visible_paths(dir)? else {
+        return walk_dir_nofollow(root, dir, scopes, entries);
     };
-    if !meta.file_type().is_file() {
-        return Vec::new();
+    for rel in paths {
+        // `git ls-files` marks an untracked nested repository with a trailing slash.
+        let rel = rel.trim_end_matches('/');
+        if has_symlinked_parent(dir, rel) {
+            // Deleted as far as the tree is concerned; the link itself is listed separately.
+            continue;
+        }
+        freeze_path(root, &dir.join(rel), scopes, entries)?;
     }
-    let Ok(bytes) = read_regular_file_nofollow(&gi_path, ".gitignore") else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
-        .map(|l| l.trim_start_matches('/').to_string())
-        .collect()
+    Ok(())
 }
 
-fn is_gitignored(patterns: &[String], norm_rel: &str, file_name: &str) -> bool {
-    for pat in patterns {
-        let dir_clean = pat.trim_end_matches('/');
-        if norm_rel == dir_clean || norm_rel.starts_with(&format!("{}/", dir_clean)) {
-            return true;
-        }
-        if glob_matches(pat, norm_rel) || (!pat.contains('/') && glob_matches(pat, file_name)) {
-            return true;
+/// Lists tracked + unignored paths, or `None` when `root` is not itself a usable git repository.
+fn git_visible_paths(root: &Path) -> Result<Option<BTreeSet<String>>, FreezeError> {
+    let git_dir = root.join(".git");
+    if fs::symlink_metadata(&git_dir).is_err() {
+        return Ok(None);
+    }
+    let mut cmd = Command::new("git");
+    // An inherited GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_* etc. could describe a different tree.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
         }
     }
-    false
+    let out = cmd
+        .arg("-C")
+        .arg(root)
+        .arg("--git-dir=.git")
+        .arg("--work-tree=.")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
+        .args(["ls-files", "-z", "--cached", "--others"])
+        // An ignore file may hide other files, but must itself always show up in the digest.
+        .args(["--exclude-per-directory=.gitignore", "--exclude=!.gitignore"])
+        .output();
+    let Ok(out) = out else {
+        return Ok(None);
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let mut paths = BTreeSet::new();
+    for raw in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let rel = std::str::from_utf8(raw)
+            .map_err(|_| FreezeError::InvalidPath("non-UTF-8 path in workspace".to_string()))?;
+        paths.insert(rel.to_string());
+    }
+    Ok(Some(paths))
+}
+
+fn has_symlinked_parent(root: &Path, rel: &str) -> bool {
+    Path::new(rel)
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|p| {
+            fs::symlink_metadata(root.join(p))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        })
+}
+
+/// Workspace-relative path with `/` separators, exactly as it is spelled on disk.
+fn rel_path_on_disk(root: &Path, path: &Path) -> Result<String, FreezeError> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|e| FreezeError::InvalidPath(e.to_string()))?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_str().ok_or_else(|| {
+                FreezeError::InvalidPath("non-UTF-8 path in workspace".to_string())
+            })?),
+            _ => return Err(FreezeError::InvalidPath(rel.display().to_string())),
+        }
+    }
+    require_canonical_rel_path(&parts.join("/"))
 }
 
 fn walk_dir_nofollow(
     root: &Path,
     current: &Path,
     scopes: &[String],
-    ignores: &[String],
     entries: &mut BTreeMap<String, TreeEntry>,
 ) -> Result<(), FreezeError> {
     let read_dir = fs::read_dir(current).map_err(|e| FreezeError::Io(e.to_string()))?;
-    let mut children = Vec::new();
     for item in read_dir {
         let dir_entry = item.map_err(|e| FreezeError::Io(e.to_string()))?;
-        children.push(dir_entry.path());
-    }
-    children.sort();
-
-    for path in children {
-        let Some(name_os) = path.file_name() else {
-            continue;
-        };
-        if name_os == ".git" {
+        if dir_entry.file_name() == ".git" {
             continue;
         }
-        let file_name_str = name_os.to_string_lossy();
-        let rel_os = path
-            .strip_prefix(root)
-            .map_err(|e| FreezeError::InvalidPath(e.to_string()))?;
-        let rel_str = rel_os
-            .to_str()
-            .ok_or_else(|| FreezeError::InvalidPath("non-UTF-8 path in workspace".to_string()))?;
-        let norm_rel = normalize_rel_path(rel_str)?;
-        if is_gitignored(ignores, &norm_rel, &file_name_str) {
-            continue;
-        }
-
-        let meta = fs::symlink_metadata(&path).map_err(|e| FreezeError::Io(e.to_string()))?;
-        let ft = meta.file_type();
-
-        if ft.is_symlink() {
-            if !scopes.is_empty() && !scopes.iter().any(|pat| glob_matches(pat, &norm_rel)) {
-                continue;
-            }
-            let target_path = fs::read_link(&path).map_err(|e| FreezeError::Io(e.to_string()))?;
-            #[cfg(unix)]
-            let target_bytes: Vec<u8> = {
-                use std::os::unix::ffi::OsStrExt;
-                target_path.as_os_str().as_bytes().to_vec()
-            };
-            #[cfg(not(unix))]
-            let target_bytes: Vec<u8> = target_path.to_string_lossy().as_bytes().to_vec();
-
-            entries.insert(
-                norm_rel.clone(),
-                TreeEntry {
-                    path: norm_rel,
-                    kind: EntryKind::Symlink,
-                    mode: 0o120000,
-                    size: target_bytes.len() as u64,
-                    content_digest: sha256_prefixed(&target_bytes),
-                },
-            );
-        } else if ft.is_dir() {
-            // Never entered if it was a symlink (handled above via symlink_metadata).
-            walk_dir_nofollow(root, &path, scopes, ignores, entries)?;
-        } else if ft.is_file() {
-            if !scopes.is_empty() && !scopes.iter().any(|pat| glob_matches(pat, &norm_rel)) {
-                continue;
-            }
-            let bytes = read_regular_file_nofollow(&path, &norm_rel)?;
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::MetadataExt;
-                if (meta.mode() & 0o111) != 0 {
-                    0o100755
-                } else {
-                    0o100644
-                }
-            };
-            #[cfg(not(unix))]
-            let mode = 0o100644;
-
-            entries.insert(
-                norm_rel.clone(),
-                TreeEntry {
-                    path: norm_rel,
-                    kind: EntryKind::Regular,
-                    mode,
-                    size: bytes.len() as u64,
-                    content_digest: sha256_prefixed(&bytes),
-                },
-            );
-        } else {
-            return Err(FreezeError::UnsupportedFileType(norm_rel));
-        }
+        freeze_path(root, &dir_entry.path(), scopes, entries)?;
     }
     Ok(())
 }
 
-fn read_regular_file_nofollow(path: &Path, rel_label: &str) -> Result<Vec<u8>, FreezeError> {
+fn freeze_path(
+    root: &Path,
+    path: &Path,
+    scopes: &[String],
+    entries: &mut BTreeMap<String, TreeEntry>,
+) -> Result<(), FreezeError> {
+    let rel = rel_path_on_disk(root, path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        // Tracked in the index but gone from disk: a deletion.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(e) => return Err(FreezeError::Io(format!("{}: {}", rel, e))),
+    };
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        // Never entered if it was a symlink (`symlink_metadata` does not follow).
+        return freeze_dir(root, path, scopes, entries);
+    }
+    if !ft.is_symlink() && !ft.is_file() {
+        return Err(FreezeError::UnsupportedFileType(rel));
+    }
+    if !scopes.is_empty() && !scopes.iter().any(|pat| glob_matches(pat, &rel)) {
+        return Ok(());
+    }
+    if ft.is_symlink() {
+        let target_path = fs::read_link(path).map_err(|e| FreezeError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        let target_bytes: Vec<u8> = {
+            use std::os::unix::ffi::OsStrExt;
+            target_path.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let target_bytes: Vec<u8> = target_path.to_string_lossy().as_bytes().to_vec();
+        return insert_unique(
+            entries,
+            TreeEntry {
+                path: rel,
+                kind: EntryKind::Symlink,
+                mode: 0o120000,
+                size: target_bytes.len() as u64,
+                content_digest: sha256_prefixed(&target_bytes),
+            },
+        );
+    }
+    let (size, content_digest) = hash_regular_file_nofollow(path, &rel)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o111) != 0 {
+            0o100755
+        } else {
+            0o100644
+        }
+    };
+    #[cfg(not(unix))]
+    let mode = 0o100644;
+    insert_unique(
+        entries,
+        TreeEntry {
+            path: rel,
+            kind: EntryKind::Regular,
+            mode,
+            size,
+            content_digest,
+        },
+    )
+}
+
+/// Hashes a file in fixed-size chunks, so memory use does not depend on file size.
+fn hash_regular_file_nofollow(path: &Path, rel_label: &str) -> Result<(u64, String), FreezeError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -363,10 +446,21 @@ fn read_regular_file_nofollow(path: &Path, rel_label: &str) -> Result<Vec<u8>, F
     if !meta.file_type().is_file() {
         return Err(FreezeError::SymlinkRace(rel_label.to_string()));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf)
-        .map_err(|e| FreezeError::Io(format!("{}: {}", rel_label, e)))?;
-    Ok(buf)
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                size += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FreezeError::Io(format!("{}: {}", rel_label, e))),
+        }
+    }
+    Ok((size, hasher.finalize_prefixed()))
 }
 
 /// Computes exact `added`, `modified` (content, mode, or file<->symlink swap), and `deleted` paths.
@@ -451,7 +545,7 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
-fn match_single_segment(pat: &[u8], text: &[u8]) -> bool {
+pub(crate) fn match_single_segment(pat: &[u8], text: &[u8]) -> bool {
     let mut p = 0usize;
     let mut t = 0usize;
     let mut star_p: Option<usize> = None;
@@ -532,7 +626,7 @@ impl TreeSnapshot {
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| FreezeError::CorruptSnapshot("missing entry path".to_string()))?;
-            let path = normalize_rel_path(raw_path)?;
+            let path = require_canonical_rel_path(raw_path)?;
             let kind_str = item
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -558,8 +652,8 @@ impl TreeSnapshot {
                     "invalid entry content_digest".to_string(),
                 ));
             }
-            entries.insert(
-                path.clone(),
+            insert_unique(
+                &mut entries,
                 TreeEntry {
                     path,
                     kind,
@@ -567,7 +661,7 @@ impl TreeSnapshot {
                     size,
                     content_digest,
                 },
-            );
+            )?;
         }
         let recomputed = compute_snapshot_digest(&entries);
         if recomputed != digest {

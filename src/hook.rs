@@ -4,11 +4,12 @@
 //! - **OpenAI Codex CLI** (`PreToolUse` with full `apply_patch` parser, `PostToolUse`, `Stop`)
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::brand::cli_name;
 use crate::freeze::{
-    diff_snapshots, find_out_of_scope_paths, freeze_workspace, normalize_rel_path,
+    diff_snapshots, find_out_of_scope_paths, freeze_workspace, match_single_segment,
+    normalize_rel_path,
 };
 use crate::gate::{normalize_family, LedgerGate};
 use crate::json::Json;
@@ -138,12 +139,26 @@ pub fn handle_hook(
 
     let ledger = Ledger::open(workspace_root)?;
 
+    // A gate that cannot read its own state says no in the harness's own format, instead of
+    // relying on how each harness treats a hook that exits with an error.
     match event {
         HookEvent::SessionStart => handle_session_start(&ledger, harness, &payload),
-        HookEvent::PreToolUse => handle_pre_tool(&ledger, harness, &payload),
-        HookEvent::PostToolUse => handle_post_tool(&ledger, harness, &payload),
-        HookEvent::Stop => handle_stop(&ledger, harness, &payload),
+        HookEvent::PreToolUse => Ok(handle_pre_tool(&ledger, harness, &payload)
+            .unwrap_or_else(|e| deny_pre_tool(harness, &state_error_reason(&e)))),
+        // Checks are only recorded by `witness`, which runs them itself. Nothing a tool call
+        // says about its own result is evidence.
+        HookEvent::PostToolUse => Ok(allow_response(harness, event_name(event))),
+        HookEvent::Stop => Ok(handle_stop(&ledger, harness, &payload)
+            .unwrap_or_else(|e| block_stop_response(harness, &state_error_reason(&e)))),
     }
+}
+
+fn state_error_reason(e: &LedgerError) -> String {
+    format!(
+        "{}. A human must inspect it and run `{} handoff clear` in a terminal.",
+        e,
+        cli_name()
+    )
 }
 
 fn handle_session_start(
@@ -180,7 +195,8 @@ fn handle_pre_tool(
 ) -> Result<HookResponse, LedgerError> {
     let brand = cli_name();
     let (tool_name, tool_args) = extract_tool_call(harness, payload);
-    let candidate_paths = extract_candidate_paths(&tool_name, &tool_args, &ledger.workspace_root);
+    let candidate_paths = extract_candidate_paths(&tool_name, &tool_args);
+    let state = LedgerGate::new(ledger).load_state()?;
     let shell_cmd = extract_shell_command(&tool_name, &tool_args);
 
     // 1. Out-of-band Self-Defense: block any read/write/shell access to `.git/<brand>` or key state!
@@ -191,10 +207,11 @@ fn handle_pre_tool(
         "tx_journal.json".to_string(),
     ];
     for p in &candidate_paths {
-        let lower = p.replace('\\', "/").to_ascii_lowercase();
+        let lower = clean_segments(p).join("/").to_ascii_lowercase();
         if lower.starts_with(".git/")
             || lower == ".git"
             || protected_markers.iter().any(|m| lower.contains(m))
+            || resolves_into_protected_dir(p, ledger)
         {
             let reason = format!(
                 "{} self-defense: tool '{}' attempted to access protected state '{}'",
@@ -204,13 +221,31 @@ fn handle_pre_tool(
         }
     }
     if let Some(ref cmd) = shell_cmd {
-        let cmd_norm = cmd.replace('\\', "/");
+        let tokens = shell_tokens(cmd);
+        let cmd_norm = tokens.join(" ");
+        let key_dir = ledger.key_path.parent().map(|d| d.to_string_lossy());
         // Allow invoking `<brand> ...` CLI itself, but block direct shell manipulation of `.git/<brand>` or `.local/state/<brand>`!
-        let touches_protected = protected_markers.iter().any(|m| cmd_norm.contains(m));
+        let touches_protected = protected_markers.iter().any(|m| cmd_norm.contains(m))
+            || key_dir.is_some_and(|d| cmd_norm.contains(d.as_ref()))
+            || tokens.iter().any(|t| token_globs_protected_dir(t, &brand));
         if touches_protected {
             let reason = format!(
                 "{} self-defense: shell command attempted direct access to protected ledger/key path",
                 brand
+            );
+            return Ok(deny_pre_tool(harness, &reason));
+        }
+        // An agent may run a check whose command was fixed when the handoff was locked. Opening
+        // a handoff, clearing one and recording a review belong to whoever supervises the agent.
+        let bound = |id: &str| {
+            state
+                .as_ref()
+                .is_some_and(|s| s.check_commands.contains_key(id))
+        };
+        if let Some(sub) = supervisor_subcommand(&tokens, &brand, bound) {
+            let reason = format!(
+                "`{} {}` must be run by the supervising human or orchestrator, not from an agent session",
+                brand, sub
             );
             return Ok(deny_pre_tool(harness, &reason));
         }
@@ -248,13 +283,16 @@ fn handle_pre_tool(
     }
 
     // 3. Active Handoff `write_scope` enforcement on file-editing tools and `apply_patch`!
-    if !candidate_paths.is_empty() {
-        let gate_ctrl = LedgerGate::new(ledger);
-        if let Some(state) = gate_ctrl.load_state()? {
+    if let Some(state) = state {
+        if candidate_paths.is_empty() && tool_name == "apply_patch" {
+            let reason = "write scope violation: could not read any file path from apply_patch";
+            return Ok(deny_pre_tool(harness, reason));
+        }
+        if !candidate_paths.is_empty() {
             let mut normalized = Vec::new();
             for raw in &candidate_paths {
                 match normalize_workspace_target(raw, &ledger.workspace_root) {
-                    Ok(rel) => normalized.push(rel),
+                    Ok(rels) => normalized.extend(rels),
                     Err(bad) => {
                         let reason = format!(
                             "write scope violation: path '{}' escapes workspace or is invalid ({})",
@@ -280,58 +318,28 @@ fn handle_pre_tool(
     Ok(allow_response(harness, event_name(HookEvent::PreToolUse)))
 }
 
-fn handle_post_tool(
-    ledger: &Ledger,
-    harness: Harness,
-    payload: &Json,
-) -> Result<HookResponse, LedgerError> {
-    let (tool_name, tool_args) = extract_tool_call(harness, payload);
-    // Transparent auto-witness when harness provides explicit check_id + exit_code in PostToolUse
-    let check_id_opt = payload
-        .get("check_id")
-        .and_then(|v| v.as_str())
-        .or_else(|| tool_args.get("check_id").and_then(|v| v.as_str()));
-
-    if let Some(cid) = check_id_opt {
-        let exit_code = payload
-            .get("exit_code")
-            .or_else(|| payload.get("tool_response").and_then(|r| r.get("exit_code")))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let output_str = payload
-            .get("output")
-            .or_else(|| payload.get("tool_response").and_then(|r| r.get("stdout")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let snap =
-            freeze_workspace(&ledger.workspace_root, &[]).map_err(LedgerError::Freeze)?;
-        ledger.save_snapshot(&snap)?;
-        let blob = ledger.store_blob(output_str.as_bytes())?;
-        let cmd_str = extract_shell_command(&tool_name, &tool_args).unwrap_or(tool_name);
-        ledger.append(
-            "check_witnessed",
-            Json::object([
-                ("check_id", Json::Str(cid.to_string())),
-                ("command", Json::Array(vec![Json::Str(cmd_str)])),
-                ("tree_digest", Json::Str(snap.digest.clone())),
-                ("post_tree_digest", Json::Str(snap.digest)),
-                ("mutated_workspace", Json::Bool(false)),
-                ("exit_code", Json::Int(exit_code)),
-                ("output_sha256", Json::Str(blob)),
-                ("duration_ms", Json::Int(0)),
-            ]),
-        )?;
-    }
-
-    Ok(allow_response(harness, event_name(HookEvent::PostToolUse)))
-}
-
 fn handle_stop(
     ledger: &Ledger,
     harness: Harness,
     payload: &Json,
 ) -> Result<HookResponse, LedgerError> {
-    // Harness-specific non-idle early returns:
+    let gate_ctrl = LedgerGate::new(ledger);
+    let Some(mut state) = gate_ctrl.load_state()? else {
+        return Ok(allow_response(harness, "Stop"));
+    };
+
+    if state.escalated {
+        let msg = format!(
+            "ESCALATE_TO_HUMAN: task '{}' already exhausted {} repair rounds. Stop stays blocked until a human runs `{} handoff clear` in a terminal.",
+            state.handoff.task_id,
+            state.max_rounds,
+            cli_name()
+        );
+        return Ok(escalate_stop_response(harness, &msg));
+    }
+
+    // The harness says work is still running, so this is a pause rather than a finish. It asks
+    // again when idle.
     if harness == Harness::Claude {
         if let Some(bg) = payload.get("background_tasks").and_then(|v| v.as_array()) {
             if !bg.is_empty() {
@@ -343,19 +351,6 @@ fn handle_stop(
         if payload.get("fullyIdle").and_then(|v| v.as_bool()) == Some(false) {
             return Ok(allow_response(harness, "Stop"));
         }
-    }
-
-    let gate_ctrl = LedgerGate::new(ledger);
-    let Some(mut state) = gate_ctrl.load_state()? else {
-        return Ok(allow_response(harness, "Stop"));
-    };
-
-    if state.escalated {
-        let msg = format!(
-            "ESCALATE_TO_HUMAN: task '{}' already exhausted {} repair rounds.",
-            state.handoff.task_id, state.max_rounds
-        );
-        return Ok(escalate_stop_response(harness, &msg));
     }
 
     let base_snap = ledger.load_snapshot(&state.base_digest)?;
@@ -405,7 +400,11 @@ fn handle_stop(
                 ("reason", Json::Str(detail.clone())),
             ]),
         )?;
-        let esc_msg = format!("ESCALATE_TO_HUMAN (round cap reached): {}", detail);
+        let esc_msg = format!(
+            "ESCALATE_TO_HUMAN (round cap reached; blocked until a human runs `{} handoff clear` in a terminal): {}",
+            cli_name(),
+            detail
+        );
         return Ok(escalate_stop_response(harness, &esc_msg));
     }
 
@@ -477,57 +476,242 @@ fn extract_tool_call(harness: Harness, payload: &Json) -> (String, Json) {
 
 fn extract_shell_command(tool_name: &str, args: &Json) -> Option<String> {
     let lower = tool_name.to_ascii_lowercase();
-    if matches!(lower.as_str(), "bash" | "run_command" | "shell") {
-        args.get("command")
-            .or_else(|| args.get("CommandLine"))
-            .or_else(|| args.get("cmd"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    } else {
-        None
+    // `apply_patch` may carry its patch text under `command`; any other tool with a command
+    // argument (including MCP shells) is treated as a shell.
+    if lower == "apply_patch" {
+        return None;
+    }
+    let cmd = ["command", "CommandLine", "cmd"]
+        .iter()
+        .find_map(|k| args.get(k))?;
+    match cmd {
+        Json::Array(parts) => {
+            let words: Vec<&str> = parts.iter().filter_map(|p| p.as_str()).collect();
+            Some(words.join(" "))
+        }
+        other => other.as_str().map(|s| s.to_string()),
     }
 }
 
-fn extract_candidate_paths(tool_name: &str, args: &Json, _workspace_root: &Path) -> Vec<String> {
+fn extract_candidate_paths(tool_name: &str, args: &Json) -> Vec<String> {
     let mut out = Vec::new();
     if tool_name == "apply_patch" {
-        if let Some(patch_str) = args
-            .as_str()
-            .or_else(|| args.get("patch").and_then(|v| v.as_str()))
-            .or_else(|| args.get("input").and_then(|v| v.as_str()))
-        {
+        if let Some(patch_str) = args.as_str().or_else(|| {
+            ["patch", "input", "command"]
+                .iter()
+                .find_map(|k| args.get(k).and_then(|v| v.as_str()))
+        }) {
             out.extend(extract_apply_patch_paths(patch_str));
         }
         return out;
     }
-    for key in ["file_path", "path", "TargetFile", "target_file"] {
-        if let Some(p) = args.get(key).and_then(|v| v.as_str()) {
-            out.push(p.to_string());
+    collect_path_args(args, false, &mut out);
+    out
+}
+
+/// Collects string values under path-like argument names at any depth, so `file_path`,
+/// `TargetFile`, `notebook_path`, `edits[].filePath` and `paths[]` are all seen.
+fn collect_path_args(value: &Json, under_path_key: bool, out: &mut Vec<String>) {
+    match value {
+        Json::Str(s) if under_path_key => out.push(s.clone()),
+        Json::Array(items) => {
+            for item in items {
+                collect_path_args(item, under_path_key, out);
+            }
+        }
+        Json::Object(map) => {
+            for (key, item) in map {
+                collect_path_args(item, is_path_key(key), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_path_key(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        key.as_str(),
+        "path"
+            | "paths"
+            | "file"
+            | "files"
+            | "filename"
+            | "filenames"
+            | "filepath"
+            | "filepaths"
+            | "targetfile"
+            | "targetpath"
+            | "notebookpath"
+            | "absolutepath"
+            | "outputpath"
+            | "newpath"
+            | "oldpath"
+            | "destination"
+            | "destinationpath"
+            | "dest"
+    )
+}
+
+/// Splits a path on `/` (and `\\`), dropping empty and `.` segments and applying `..`.
+fn clean_segments(raw: &str) -> Vec<String> {
+    let mut segs: Vec<String> = Vec::new();
+    for seg in raw.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s.to_string()),
         }
     }
-    if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
-        for item in edits {
-            if let Some(p) = item.get("file_path").and_then(|v| v.as_str()) {
-                out.push(p.to_string());
+    segs
+}
+
+/// Splits a shell command into words with quotes and escapes removed and each word's path
+/// tidied. This is not a shell parser: variables, substitutions and scripts are not followed.
+fn shell_tokens(cmd: &str) -> Vec<String> {
+    cmd.replace("\\\n", "")
+        .replace(['"', '\'', '\\'], "")
+        .split(|c: char| c.is_whitespace() || ";|&()<>`=".contains(c))
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let joined = clean_segments(t).join("/");
+            if t.starts_with('/') {
+                format!("/{}", joined)
+            } else {
+                joined
             }
+        })
+        .collect()
+}
+
+/// Whether a word such as `.git/cold*` or `.g?t/[c]oldanvil` can expand to a protected directory.
+fn token_globs_protected_dir(token: &str, brand: &str) -> bool {
+    let segs: Vec<String> = token
+        .to_ascii_lowercase()
+        .split('/')
+        .map(wildcard_brackets)
+        .collect();
+    segs.windows(2).any(|w| {
+        let parent = w[0].as_bytes();
+        // An unquoted wildcard never matches a leading dot.
+        let is_parent = (parent.starts_with(b".") && match_single_segment(parent, b".git"))
+            || match_single_segment(parent, b"state") && !parent.starts_with(b"*");
+        is_parent && match_single_segment(w[1].as_bytes(), brand.as_bytes())
+    })
+}
+
+/// Replaces each `[...]` or `{...}` group with `*`, which matches at least as much.
+fn wildcard_brackets(seg: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in seg.chars() {
+        match c {
+            '[' | '{' => {
+                if depth == 0 {
+                    out.push('*');
+                }
+                depth += 1;
+            }
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
         }
     }
     out
 }
 
-fn normalize_workspace_target(raw: &str, workspace_root: &Path) -> Result<String, String> {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        let stripped = p
-            .strip_prefix(workspace_root)
-            .map_err(|_| "absolute path outside workspace root".to_string())?;
-        let s = stripped
+/// Finds a `<brand> handoff|gate|witness` call that an agent session may not make.
+fn supervisor_subcommand(
+    tokens: &[String],
+    brand: &str,
+    bound: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    tokens.iter().enumerate().find_map(|(i, tok)| {
+        let exe = tok.rsplit('/').next().unwrap_or(tok);
+        let exe = exe
+            .trim_end_matches(".exe")
+            .trim_end_matches(".js")
+            .to_ascii_lowercase();
+        if exe != brand && exe != crate::brand::CLI_NAME {
+            return None;
+        }
+        match tokens.get(i + 1)?.as_str() {
+            "handoff" => Some("handoff"),
+            "gate" => Some("gate"),
+            "witness" if !tokens.get(i + 2).is_some_and(|id| bound(id)) => Some("witness"),
+            _ => None,
+        }
+    })
+}
+
+/// Follows symlinks in the part of `path` that exists and appends the rest unchanged.
+fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, String> {
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err("path contains '..'".to_string());
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        match std::fs::canonicalize(cur) {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(_) if std::fs::symlink_metadata(cur).is_ok() => {
+                return Err("path goes through an unresolvable link".to_string())
+            }
+            Err(_) => {
+                missing.push(cur.file_name().ok_or("path cannot be resolved")?);
+                cur = cur.parent().ok_or("path cannot be resolved")?;
+            }
+        }
+    }
+}
+
+fn resolves_into_protected_dir(raw: &str, ledger: &Ledger) -> bool {
+    let Ok(real) = resolve_existing_prefix(&ledger.workspace_root.join(raw)) else {
+        return false;
+    };
+    [
+        Some(ledger.workspace_root.join(".git").as_path()),
+        Some(ledger.state_dir.as_path()),
+        ledger.key_path.parent(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|dir| real.starts_with(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())))
+}
+
+/// Workspace-relative forms of a tool's target: the file the path really leads to, plus the path
+/// as written when that differs. Both have to be in scope.
+fn normalize_workspace_target(raw: &str, workspace_root: &Path) -> Result<Vec<String>, String> {
+    if raw != raw.trim() || (cfg!(unix) && raw.contains('\\')) {
+        return Err("surrounding whitespace or backslash in path".to_string());
+    }
+    let rel_to = |path: &Path, root: &Path| -> Result<String, String> {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| "outside workspace root".to_string())?;
+        let rel = rel
             .to_str()
             .ok_or_else(|| "non-UTF8 target path".to_string())?;
-        normalize_rel_path(s).map_err(|e| e.to_string())
-    } else {
-        normalize_rel_path(raw).map_err(|e| e.to_string())
+        normalize_rel_path(rel).map_err(|e| e.to_string())
+    };
+    let written = workspace_root.join(raw);
+    let real_root = std::fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
+    let mut rels = vec![rel_to(&resolve_existing_prefix(&written)?, &real_root)?];
+    if let Ok(lexical) = rel_to(&written, workspace_root) {
+        if lexical != rels[0] {
+            rels.push(lexical);
+        }
     }
+    Ok(rels)
 }
 
 fn is_mutating_tool(tool_name: &str) -> bool {
@@ -539,6 +723,7 @@ fn is_mutating_tool(tool_name: &str) -> bool {
             | "edit"
             | "write"
             | "multiedit"
+            | "notebookedit"
             | "write_file"
             | "edit_file"
             | "replace_file_content"
@@ -615,16 +800,12 @@ fn block_stop_response(harness: Harness, reason: &str) -> HookResponse {
     }
 }
 
-fn escalate_stop_response(_harness: Harness, reason: &str) -> HookResponse {
-    let stdout_json = Json::object([
-        ("decision", Json::Str("allow".to_string())),
-        ("escalated", Json::Bool(true)),
-        ("reason", Json::Str(reason.to_string())),
-    ]);
-    HookResponse {
-        allowed: true,
-        escalated: true,
-        reason: reason.to_string(),
-        stdout_json,
+/// Reports the round cap. Reaching the cap is not a pass, so Stop stays blocked.
+fn escalate_stop_response(harness: Harness, reason: &str) -> HookResponse {
+    let mut resp = block_stop_response(harness, reason);
+    resp.escalated = true;
+    if let Json::Object(map) = &mut resp.stdout_json {
+        map.insert("escalated".to_string(), Json::Bool(true));
     }
+    resp
 }

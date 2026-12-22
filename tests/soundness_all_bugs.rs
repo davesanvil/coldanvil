@@ -22,7 +22,8 @@ use coldanvil::hook::{extract_apply_patch_paths, handle_hook, Harness, HookEvent
 use coldanvil::hygiene::{load_denylist, scan_bytes, scan_repo, scan_text};
 use coldanvil::ledger::{now_epoch_ms, Ledger, LedgerError};
 use coldanvil::receipt::{
-    issue_receipt, verify_receipt, ReceiptCheckEntry, ReceiptError, ReceiptInput,
+    issue_receipt, verify_receipt, verify_receipt_with_signers, ReceiptCheckEntry, ReceiptError,
+    ReceiptInput,
 };
 use coldanvil::tx::{
     scoped_state_digest, Change, Executor, Item, KvTarget, Phase, State, TargetError, TargetStore,
@@ -1149,7 +1150,7 @@ fn hooks_enforce_self_defense_codex_apply_patch_agy_idle_and_claude_max_rounds()
     .unwrap();
     assert!(!stop2.allowed);
 
-    // Round 3 Stop hits MAX_ROUNDS = 3 -> cleanly escalates (`escalated: true`) instead of looping forever!
+    // Round 3 Stop hits MAX_ROUNDS = 3 -> escalates (`escalated: true`) and stays blocked for a human.
     let stop3 = handle_hook(
         &ws,
         Harness::Claude,
@@ -1157,7 +1158,7 @@ fn hooks_enforce_self_defense_codex_apply_patch_agy_idle_and_claude_max_rounds()
         r#"{"stop_hook_active":true}"#,
     )
     .unwrap();
-    assert!(stop3.allowed);
+    assert!(!stop3.allowed);
     assert!(stop3.escalated);
 }
 
@@ -1203,12 +1204,18 @@ fn receipts_scrub_leaks_and_verify_hmac_plus_openssh_ed25519_signatures() {
     // 2. Dual HMAC + OpenSSH Ed25519 signature verifies with AND without shared HMAC key!
     let issued = issue_receipt(&clean_input, &key, Some(tmp.path())).unwrap();
     assert!(issued.armor_block.contains("-----BEGIN COLDANVIL RECEIPT-----"));
-    let v_both = verify_receipt(&issued.markdown_card, Some(&key)).unwrap();
+    let signers = tmp.path().join("signers");
+    let pubkey = issued.ed25519_pubkey.as_ref().unwrap();
+    fs::write(&signers, format!("signer@example.com {}\n", pubkey)).unwrap();
+    let v_both =
+        verify_receipt_with_signers(&issued.markdown_card, Some(&key), Some(&signers)).unwrap();
     assert!(v_both.hmac_verified);
     assert!(v_both.ed25519_verified);
 
     // Public-key-only verification (no shared HMAC secret — simulates third-party PR reader!)
-    let v_pub_only = verify_receipt(&issued.armor_block, None).unwrap();
+    assert!(verify_receipt(&issued.armor_block, None).is_err());
+    let v_pub_only =
+        verify_receipt_with_signers(&issued.armor_block, None, Some(&signers)).unwrap();
     assert!(!v_pub_only.hmac_verified);
     assert!(v_pub_only.ed25519_verified);
 
@@ -1276,6 +1283,28 @@ fn cli_rebrand_env_switches_banners_hooks_and_receipts_in_one_setting() {
     let agy_cfg = fs::read_to_string(repo.join(".agents/hooks.json")).unwrap();
     assert!(agy_cfg.contains("shearpin hook agy stop"));
 
+    // A receipt needs an `apply` decision, so take one small task through the gate first.
+    fs::write(
+        repo.join("shearpin.toml"),
+        "[checks]\nunit = { run = \"grep -q main src/main.rs\" }\n",
+    )
+    .unwrap();
+    for args in [
+        "handoff init --task t --owner claude --scope src/** --require unit",
+        "witness unit",
+        "gate --author claude --author-family anthropic --reviewer rev --reviewer-family google",
+    ] {
+        let out = Command::new(bin)
+            .env("ANVIL_CLI_NAME", "shearpin")
+            .env("ANVIL_KEY_DIR", tmp.path().join("keys"))
+            .args(args.split(' '))
+            .arg("--root")
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}: {:?}", args, out);
+    }
+
     // 2. Emit & verify `-----BEGIN SHEARPIN RECEIPT-----` via real CLI stdin/stdout!
     let rec_out = Command::new(bin)
         .env("ANVIL_CLI_NAME", "shearpin")
@@ -1290,27 +1319,40 @@ fn cli_rebrand_env_switches_banners_hooks_and_receipts_in_one_setting() {
 
     use std::io::Write;
     use std::process::Stdio;
-    let mut verify_child = Command::new(bin)
-        .env("ANVIL_CLI_NAME", "shearpin")
-        .env("ANVIL_KEY_DIR", tmp.path().join("keys"))
-        .args(["receipt", "--verify", "--root"])
-        .arg(&repo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    verify_child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(armor.as_bytes())
-        .unwrap();
-    let verify_res = verify_child.wait_with_output().unwrap();
-    assert!(verify_res.status.success());
-    let verify_stdout = String::from_utf8_lossy(&verify_res.stdout);
-    assert!(verify_stdout.contains("RECEIPT VERIFIED:"));
-    assert!(verify_stdout.contains("hmac=true"));
-    assert!(verify_stdout.contains("ed25519=true"));
+    let pubkey =
+        fs::read_to_string(repo.join(".git/shearpin/ed25519_receipt_key.pub")).unwrap();
+    let signers = tmp.path().join("signers");
+    fs::write(&signers, format!("signer@example.com {}", pubkey)).unwrap();
+    // The owner checks the HMAC; anyone else checks Ed25519 against signers they trust.
+    for (extra, expected) in [
+        (vec![], "hmac=true ed25519=false"),
+        (
+            vec!["--allowed-signers", signers.to_str().unwrap()],
+            "hmac=false ed25519=true",
+        ),
+    ] {
+        let mut verify_child = Command::new(bin)
+            .env("ANVIL_CLI_NAME", "shearpin")
+            .env("ANVIL_KEY_DIR", tmp.path().join("keys"))
+            .args(["receipt", "--verify", "--root"])
+            .arg(&repo)
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        verify_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(armor.as_bytes())
+            .unwrap();
+        let verify_res = verify_child.wait_with_output().unwrap();
+        assert!(verify_res.status.success());
+        let verify_stdout = String::from_utf8_lossy(&verify_res.stdout);
+        assert!(verify_stdout.contains("RECEIPT VERIFIED:"));
+        assert!(verify_stdout.contains(expected), "{}", verify_stdout);
+    }
 }
 
 #[test]
@@ -1322,6 +1364,11 @@ fn cli_end_to_end_handoff_witness_hooks_gate_and_tx_subcommands() {
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("src/app.rs"), "pub fn ok() -> bool { false }\n").unwrap();
+    fs::write(
+        repo.join("coldanvil.toml"),
+        "[checks]\nunit = { run = \"grep -q true src/app.rs\" }\n",
+    )
+    .unwrap();
 
     let run = |args: &[&str]| -> (bool, String) {
         let out = Command::new(bin)
