@@ -129,7 +129,7 @@ export function execColdanvil(args, options = {}) {
 }
 
 /**
- * Return the CLI version banner (e.g. "coldanvil 0.2.0").
+ * Return the CLI version banner (e.g. "coldanvil 0.3.0").
  *
  * @param {{ bin?: string, cwd?: string, env?: Record<string, string | undefined> }} [options]
  */

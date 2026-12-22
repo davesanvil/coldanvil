@@ -25,9 +25,9 @@ test("resolveBinary locates the compiled coldanvil binary", () => {
   assert.equal(coldanvil.resolveBinary(), binPath);
 });
 
-test("version reports coldanvil 0.2.0", () => {
+test("version reports coldanvil 0.3.0", () => {
   const out = version();
-  assert.match(out, /^coldanvil\s+0\.2\.0$/);
+  assert.match(out, /^coldanvil\s+0\.3\.0$/);
 });
 
 test("freeze computes deterministic O_NOFOLLOW Merkle digest and detects edits", () => {
@@ -112,7 +112,7 @@ test("CLI bin shim forwards arguments and exit status cleanly", () => {
     encoding: "utf8",
   });
   assert.equal(ver.status, 0);
-  assert.match(ver.stdout.trim(), /^coldanvil\s+0\.2\.0$/);
+  assert.match(ver.stdout.trim(), /^coldanvil\s+0\.3\.0$/);
 
   const bad = spawnSync(process.execPath, [BIN_SHIM, "no-such-subcommand"], {
     encoding: "utf8",

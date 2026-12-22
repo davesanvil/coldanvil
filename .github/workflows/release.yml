@@ -137,7 +137,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
+    name: Draft GitHub Release
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -173,7 +173,7 @@ jobs:
         with:
           subject-path: release-assets/coldanvil-*
 
-      - name: Create GitHub Release and attach assets
+      - name: Create draft GitHub Release and attach assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,6 +181,8 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
+            --draft \
+            --verify-tag \
             release-assets/coldanvil-* \
             release-assets/SHA256SUMS.txt \
             --title "coldanvil $TAG" \

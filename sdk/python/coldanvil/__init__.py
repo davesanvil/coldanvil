@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any, Literal
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "__version__",
     "BenchResult",
@@ -237,7 +237,7 @@ def version(
     cwd: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Return the CLI version banner (e.g. `coldanvil 0.2.0`)."""
+    """Return the CLI version banner (e.g. `coldanvil 0.3.0`)."""
     res = run(["--version"], binary=binary, cwd=cwd, env=env)
     if res.exit_code != 0:
         raise ColdanvilError(

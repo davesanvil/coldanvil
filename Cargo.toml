@@ -1,6 +1,6 @@
 [package]
 name = "coldanvil"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Mechanical execution interlocks, O_NOFOLLOW Merkle digests, cross-family review gates, CAS rollback journals, and signed receipts for AI agents."
 license = "MIT"
