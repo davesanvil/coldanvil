@@ -6,7 +6,7 @@
 [![CI](../../actions/workflows/ci.yml/badge.svg?branch=main)](../../actions/workflows/ci.yml)
 
 AI coding agents say "all tests pass" when a check never ran, or ran before the last edit. `coldanvil` hooks
-into the agent, records what really ran against which files, and sends the agent back when the two don't match.
+into the agent, helps record what ran against which files, and can send the agent back when the two don't match.
 
 One Rust binary with no dependencies and no `unsafe`. It has hooks for Claude Code, Google Antigravity (`agy`) and OpenAI Codex CLI.
 
@@ -51,8 +51,8 @@ coldanvil status                    # what passed, what is stale, what never ran
 | `freeze` | Prints one digest of the folder: every file it doesn't ignore, with its mode and path |
 | `witness <id> -- <cmd>` | Runs a check and stores its result against that digest |
 | `gate` | Decides whether a reviewed change can go in |
-| `tx` | Applies, reconciles and rolls back a change to an outside system |
-| `hygiene` | Scans tracked files and the latest commit for secrets, addresses and home paths |
+| `tx` | Applies, reconciles and rolls back a change in a local test store, a stand-in for an outside system |
+| `hygiene` | Scans tracked files and the commit history for secrets, addresses and home paths |
 | `status` | Shows what was touched and what has been checked |
 | `demo`, `bench` | Shows the traps; measures the speed on your machine |
 
